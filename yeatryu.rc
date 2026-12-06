@@ -6,8 +6,8 @@
 204 RCDATA "art_lodge.png"
 205 RCDATA "art_violet.jpg"
 1 VERSIONINFO
-FILEVERSION 1,0,4,0
-PRODUCTVERSION 1,0,4,0
+FILEVERSION 1,0,5,0
+PRODUCTVERSION 1,0,5,0
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -47,7 +47,7 @@ FONT 9, "Segoe UI"
 BEGIN
     LTEXT "Unlock MetaSoru", IDC_LICENSE_HEADING, 20, 45, 277, 23
     LTEXT "Activate this PC with your MetaSoru key.", -1, 21, 73, 276, 10
-    LTEXT "Request a key after earning 10 tracked invites in Meta.", -1, 21, 86, 276, 10
+    LTEXT "Join discord.gg/metabf and get 10 invites to get the key.", -1, 21, 86, 276, 10
     LTEXT "Activation key", -1, 21, 109, 276, 10
     CONTROL "", IDC_LICENSE_KEY, "Edit", WS_TABSTOP | ES_AUTOHSCROLL, 27, 128, 264, 12
     LTEXT "", IDC_LICENSE_STATUS, 21, 149, 276, 13
