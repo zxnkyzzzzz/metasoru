@@ -122,9 +122,9 @@ constexpr const char* ATTR_SORU_POSITION = "LastSoruPosition";
 constexpr bool VERBOSE = false;
 #define DBG(expr) do { if constexpr (VERBOSE) { std::cout << expr; } } while (0)
 
-static const char MODE_ORDER[] = { 0, 'X', 'Z', 'C', 'V' };
 static const char MODE_LETTERS[] = "XZCV";
-constexpr unsigned ALL_MODES = 0xF;
+constexpr unsigned ModeBit(char c) { return 1u << (unsigned)(c - 'A'); }
+constexpr unsigned ALL_MODES = ModeBit('X') | ModeBit('Z') | ModeBit('C') | ModeBit('V');
 static std::atomic<char> g_mode{ 0 };
 static std::atomic<unsigned> g_modeMask{ ALL_MODES };
 constexpr int ACCENT_COUNT = 7;
@@ -174,6 +174,7 @@ static std::atomic<bool> g_useAttrOn{ true };
 struct Stats {
     std::atomic<unsigned> detected{ 0 };
     std::atomic<unsigned> sent[4] = { {0}, {0}, {0}, {0} };
+    std::atomic<unsigned> sentOther{ 0 };
     std::atomic<unsigned> ignoredOff{ 0 };
     std::atomic<unsigned> ignoredFocus{ 0 };
     std::atomic<DWORD> lastTick{ 0 };
@@ -185,6 +186,7 @@ static Stats g_stats;
 static void ResetStats() {
     g_stats.detected = 0;
     for (auto& s : g_stats.sent) s = 0;
+    g_stats.sentOther = 0;
     g_stats.ignoredOff = 0;
     g_stats.ignoredFocus = 0;
     g_stats.lastTick = 0;
@@ -198,15 +200,46 @@ static bool g_taskbarHidden = false;
 static bool g_keyConfigured = false;
 
 static std::string ModeName(char m) { return m ? std::string(1, m) : std::string("OFF"); }
+static bool IsClassicMode(char c) {
+    return c == 'X' || c == 'Z' || c == 'C' || c == 'V';
+}
 static bool ModeEnabled(char m, unsigned mask) {
+    if (m >= 'a' && m <= 'z') m = (char)(m - 32);
+    if (m < 'A' || m > 'Z' || m == 'R') return false;
+    return (mask & ModeBit(m)) != 0;
+}
+static int AppendModes(char* out, int cap, unsigned mask) {
+    int n = 0;
     for (int i = 0; i < 4; i++)
-        if (MODE_LETTERS[i] == m) return (mask >> i) & 1;
-    return false;
+        if (n < cap && ModeEnabled(MODE_LETTERS[i], mask)) out[n++] = MODE_LETTERS[i];
+    for (char c = 'A'; c <= 'Z'; ++c)
+        if (n < cap && !IsClassicMode(c) && ModeEnabled(c, mask)) out[n++] = c;
+    return n;
+}
+static char FirstMode(unsigned mask) {
+    char letters[26];
+    int n = AppendModes(letters, 26, mask);
+    return n ? letters[0] : 0;
+}
+static int ExtraCount(unsigned mask) {
+    int n = 0;
+    for (char c = 'A'; c <= 'Z'; ++c)
+        if (!IsClassicMode(c) && ModeEnabled(c, mask)) n++;
+    return n;
+}
+static char ExtraLetter(unsigned mask, int index) {
+    int n = 0;
+    for (char c = 'A'; c <= 'Z'; ++c) {
+        if (IsClassicMode(c) || !ModeEnabled(c, mask)) continue;
+        if (n++ == index) return c;
+    }
+    return 0;
 }
 static std::wstring CycleText() {
+    char letters[26];
+    int n = AppendModes(letters, 26, g_modeMask.load());
     std::wstring s = L"OFF";
-    for (int i = 0; i < 4; i++)
-        if ((g_modeMask.load() >> i) & 1) { s += L" -> "; s += (wchar_t)MODE_LETTERS[i]; }
+    for (int i = 0; i < n; i++) { s += L" -> "; s += (wchar_t)letters[i]; }
     return s;
 }
 
@@ -898,7 +931,7 @@ static bool HttpGetTextBounded(const std::wstring& host, const std::wstring& pat
     return result.first;
 }
 
-constexpr const wchar_t* APP_VERSION = L"1.0.6";
+constexpr const wchar_t* APP_VERSION = L"1.0.7";
 constexpr const wchar_t* UPDATE_API_HOST = L"api.github.com";
 constexpr const wchar_t* UPDATE_API_PATH = L"/repos/zxnkyzzzzz/metasoru/releases/latest";
 constexpr const char* UPDATE_URL_PREFIX = "https://github.com/zxnkyzzzzz/metasoru/releases/download/";
@@ -1380,9 +1413,8 @@ static std::vector<MacroConfig> ParseMacroConfigs(const std::string& body) {
 }
 
 static std::string SerializeSettings(DWORD vk, unsigned mask, const Opts& o, const std::vector<MacroConfig>& configs) {
-    std::string modes;
-    for (int i = 0; i < 4; i++)
-        if ((mask >> i) & 1) modes += MODE_LETTERS[i];
+    char modeChars[26];
+    std::string modes(modeChars, modeChars + AppendModes(modeChars, 26, mask));
     std::string s = "ModeKey=" + std::to_string(vk) + "\nModes=" + modes +
         "\nMode=" + std::to_string((int)g_mode.load()) +
         "\nTipStyle=" + std::to_string(o.tipStyle) + "\nTipMs=" + std::to_string(o.tipMs) +
@@ -1441,17 +1473,19 @@ static bool ParseSettings(const std::string& body, DWORD& vk, unsigned& mask, ch
     size_t m = body.find("Modes=");
     if (m != std::string::npos) {
         unsigned parsed = 0;
-        for (size_t i = m + 6; i < body.size() && body[i] != '\r' && body[i] != '\n'; i++)
-            for (int b = 0; b < 4; b++)
-                if (body[i] == MODE_LETTERS[b]) parsed |= 1u << b;
+        for (size_t i = m + 6; i < body.size() && body[i] != '\r' && body[i] != '\n'; i++) {
+            char c = body[i];
+            if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+            if (c >= 'A' && c <= 'Z' && c != 'R') parsed |= ModeBit(c);
+        }
         if (parsed) mask = parsed;
     }
     mode = 0;
-    long mv = 0;
-    if (ParseInt(body, "Mode=", mv) && mv > 0 && mv <= (long)'V') {
-        char cand = (char)mv;
-        for (int b = 0; b < 4; b++)
-            if (MODE_LETTERS[b] == cand) mode = cand;
+    size_t mvPos = body.find("\nMode=");
+    if (mvPos != std::string::npos) {
+        char cand = (char)strtol(body.c_str() + mvPos + 6, nullptr, 10);
+        if (cand >= 'a' && cand <= 'z') cand = (char)(cand - 32);
+        if (ModeEnabled(cand, mask)) mode = cand;
     }
     o = Opts();
     o.statusTip = ParseFlag(body, "StatusTip=", o.statusTip);
@@ -2312,7 +2346,9 @@ static Gdiplus::Bitmap* TipRenderPill(char mode, const KbAccent& ac, int M) {
 }
 static Gdiplus::Bitmap* TipRenderHud(char mode, unsigned mask, const KbAccent& ac, int M) {
     std::vector<char> chips = { 0 };
-    for (int i = 0; i < 4; i++) if ((mask >> i) & 1) chips.push_back(MODE_LETTERS[i]);
+    char letters[26];
+    int letterCount = AppendModes(letters, 26, mask);
+    for (int i = 0; i < letterCount; i++) chips.push_back(letters[i]);
     int pad = TipPx(8), gap = TipPx(6), chH = TipPx(28), bh = TipPx(44), bw = pad * 2 + gap * ((int)chips.size() - 1);
     for (char c : chips) bw += TipPx(c ? 36 : 48);
     Gdiplus::Graphics* gp;
@@ -2625,13 +2661,13 @@ static void IndicatorPreview(int corner, char mode, int accent) {
 }
 
 static char NextMode(char cur, unsigned mask) {
-    size_t n = sizeof(MODE_ORDER), idx = 0;
-    for (size_t i = 0; i < n; i++) if (MODE_ORDER[i] == cur) { idx = i; break; }
-    for (size_t step = 1; step <= n; step++) {
-        char c = MODE_ORDER[(idx + step) % n];
-        if (c == 0 || ModeEnabled(c, mask)) return c;
-    }
-    return 0;
+    char order[27];
+    int n = 0;
+    order[n++] = 0;
+    n += AppendModes(order + 1, 26, mask);
+    int idx = 0;
+    for (int i = 0; i < n; i++) if (order[i] == cur) { idx = i; break; }
+    return n ? order[(idx + 1) % n] : 0;
 }
 static void AnnounceMode(char next) {
     g_mode.store(next);
@@ -3179,7 +3215,7 @@ static void ApplySettings(DWORD vk, unsigned mask, const Opts& opts) {
     g_keyConfigured = true;
     SaveSettings();
     char cur = g_mode.load();
-    if (cur && !ModeEnabled(cur, mask)) g_mode.store(0);
+    if (cur && !ModeEnabled(cur, mask)) g_mode.store(FirstMode(mask));
     if (vk == VK_CAPITAL) ForceCapsLockOff();
     IndicatorSet(opts.indicator, g_mode.load(), opts.accent);
     UpdateTray(NIM_MODIFY);
@@ -3246,7 +3282,11 @@ constexpr int KB_TABS = 6;
 enum {
     KB_NONE = 0, KB_MIN, KB_CLOSE, KB_CANCEL, KB_SAVE,
     KB_TAB_0, KB_TAB_1, KB_TAB_2, KB_TAB_3, KB_TAB_4, KB_TAB_5,
-    KB_MODE_X, KB_MODE_Z, KB_MODE_C, KB_MODE_V,
+    KB_MODE_X, KB_MODE_Z, KB_MODE_C, KB_MODE_V, KB_MODE_ADD,
+    KB_EXTRA_0, KB_EXTRA_1, KB_EXTRA_2, KB_EXTRA_3, KB_EXTRA_4, KB_EXTRA_5,
+    KB_EXTRA_6, KB_EXTRA_7, KB_EXTRA_8, KB_EXTRA_9, KB_EXTRA_10, KB_EXTRA_11,
+    KB_EXTRA_12, KB_EXTRA_13, KB_EXTRA_14, KB_EXTRA_15, KB_EXTRA_16, KB_EXTRA_17,
+    KB_EXTRA_18, KB_EXTRA_19, KB_EXTRA_20, KB_EXTRA_21,
     KB_CHANGE, KB_HIDEKEY,
     KB_STY_0, KB_STY_1, KB_STY_2, KB_STY_3, KB_SLD_TIP,
     KB_IND_0, KB_IND_1, KB_IND_2, KB_IND_3, KB_IND_4,
@@ -3260,7 +3300,7 @@ enum {
     KB_NELEM
 };
 enum { KB_MSG_NOTE = 0, KB_MSG_NEW, KB_MSG_ERROR };
-enum { CAP_MODE, CAP_HIDE, CAP_PAUSE, CAP_FX };
+enum { CAP_MODE, CAP_HIDE, CAP_PAUSE, CAP_FX, CAP_LETTER };
 static const wchar_t* KB_TAB_NAMES[KB_TABS] = { L"Keybind", L"Tooltips", L"Timing", L"General", L"Stats", L"Macros" };
 struct KbSliderDef { int id; const Range* range; int Opts::* field; const wchar_t* title; const wchar_t* sub; bool seconds; };
 static const KbSliderDef KB_SLIDERS[4] = {
@@ -3312,6 +3352,7 @@ static RECT KbTabRect(int i) {
 static RECT KbCard(int top, int bottom) {
     return { KbPx(KbContentX()), KbPx(top), KbPx(KbContentR()), KbPx(bottom) };
 }
+static int ModeCardBottom();
 static void KbKeybindCards(RECT& key, RECT& mode) {
     if (KbSide()) {
         key = KbCard(128, 232);
@@ -3321,8 +3362,22 @@ static void KbKeybindCards(RECT& key, RECT& mode) {
         int w = (KbContentW() - gap) / 2;
         int x = KbContentX();
         key = { KbPx(x), KbPx(146), KbPx(x + w), KbPx(264) };
-        mode = { KbPx(x + w + gap), KbPx(146), KbPx(KbContentR()), KbPx(264) };
+        mode = { KbPx(x + w + gap), KbPx(146), KbPx(KbContentR()), ModeCardBottom() };
     }
+}
+static int ModeCardBottom() {
+    int rows = (ExtraCount(g_kbMask) + 8) / 8;
+    return KbPx(248 + rows * 38);
+}
+static RECT KbExtraRect(int index) {
+    RECT key, mode;
+    KbKeybindCards(key, mode);
+    const int cols = 8;
+    int w = KbPx(34), h = KbPx(30), gap = KbPx(6);
+    int col = index % cols, row = index / cols;
+    int x = mode.left + KbPx(16) + col * (w + gap);
+    int y = mode.top + KbPx(100) + row * (h + gap);
+    return { x, y, x + w, y + h };
 }
 static RECT KbChipRect(int i) {
     RECT key, mode;
@@ -3406,6 +3461,11 @@ static RECT KbProfileRect(int id) {
     return { KbPx(left), KbPx(KB_MACRO_CONTROL_TOP), KbPx(right), KbPx(KB_MACRO_CONTROL_BOTTOM) };
 }
 static RECT KbRect(int id) {
+    if (id >= KB_EXTRA_0 && id <= KB_EXTRA_21) {
+        int i = id - KB_EXTRA_0;
+        if (i >= ExtraCount(g_kbMask)) return {};
+        return KbExtraRect(i);
+    }
     if (id >= KB_PROFILE_PICK && id <= KB_PROFILE_DELETE) return KbProfileRect(id);
     switch (id) {
     case KB_MIN:          return { KbPx(KB_CLIENT_W - 72), KbPx(18), KbPx(KB_CLIENT_W - 54), KbPx(34) };
@@ -3436,6 +3496,8 @@ static RECT KbRect(int id) {
                                    KbPx(KbContentX() + 130), KbPx(KB_MACRO_CONTROL_BOTTOM) };
     case KB_MODE_X: case KB_MODE_Z: case KB_MODE_C: case KB_MODE_V:
         return KbChipRect(id - KB_MODE_X + 1);
+    case KB_MODE_ADD:
+        return KbExtraRect(ExtraCount(g_kbMask));
     case KB_STY_0: case KB_STY_1: case KB_STY_2: case KB_STY_3:
         return KbSegRect(id - KB_STY_0);
     case KB_IND_0: case KB_IND_1: case KB_IND_2: case KB_IND_3: case KB_IND_4:
@@ -3582,8 +3644,9 @@ static void KbLiveStatus(std::wstring& text, COLORREF& dot) {
 }
 static int KbActiveModeChip() {
     const char mode = g_mode.load();
+    if (!mode) return 0;
     for (int i = 0; i < 4; ++i) if (MODE_LETTERS[i] == mode) return i + 1;
-    return 0;
+    return -1;
 }
 static float KbSliderNorm(int idx, int v) {
     const Range& r = *KB_SLIDERS[idx].range;
@@ -3990,6 +4053,7 @@ static void KbPaint(HWND hwnd) {
     const bool capHide = g_kbCapturing && g_kbCapTarget == CAP_HIDE;
     const bool capMacro = g_kbCapturing && g_kbCapTarget == CAP_PAUSE;
     const bool capFx = g_kbCapturing && g_kbCapTarget == CAP_FX;
+    const bool capLetter = g_kbCapturing && g_kbCapTarget == CAP_LETTER;
     const COLORREF acc = AccBase(), accHi = AccHi();
 
     const std::wstring keyText = tab == 0 ? (capMode ? std::wstring(L"Press a key") : KeyName(g_kbPending)) : std::wstring();
@@ -4009,6 +4073,7 @@ static void KbPaint(HWND hwnd) {
             sentTotal += sent[i];
             maxSent = std::max(maxSent, sent[i]);
         }
+        sentTotal += g_stats.sentOther.load();
         detected = g_stats.detected;
         ignored = g_stats.ignoredOff + g_stats.ignoredFocus;
         constexpr int gap = 16;
@@ -4132,11 +4197,25 @@ static void KbPaint(HWND hwnd) {
                 KbStrokeRound(g, b, (float)KbPx(8), KbMix(KB_LINE, KB_TEXT_DIM, 0.7f * t));
             }
             for (int i = 0; i < 5; i++) {
-                float on = i == 0 ? 0.0f : ((g_kbMask >> (i - 1)) & 1u), hot = i == 0 ? 0.0f : g_kbHot[KB_MODE_X + i - 1];
+                float on = i == 0 ? 0.0f : (g_kbMask & ModeBit(MODE_LETTERS[i - 1]) ? 1.0f : 0.0f);
+                float hot = i == 0 ? 0.0f : g_kbHot[KB_MODE_X + i - 1];
                 COLORREF fill = KbMix(KbMix(KB_CHIP, RGB(255, 255, 255), 0.06f * hot), KbMix(KB_CHIP, acc, 0.22f), on);
                 COLORREF edge = KbMix(KbMix(KB_LINE, KB_TEXT_DIM, hot), acc, on);
                 KbFillRound(g, chip[i], (float)KbPx(8), fill);
                 KbStrokeRound(g, chip[i], (float)KbPx(8), edge, (BYTE)(160 + 80 * on));
+            }
+            {
+                const int extras = ExtraCount(g_kbMask);
+                for (int i = 0; i <= extras; i++) {
+                    bool add = i == extras;
+                    float on = add ? (capLetter ? 1.0f : 0.0f) : 1.0f;
+                    float hot = g_kbHot[add ? KB_MODE_ADD : KB_EXTRA_0 + i];
+                    RECT r = KbExtraRect(i);
+                    COLORREF fill = KbMix(KbMix(KB_CHIP, RGB(255, 255, 255), 0.06f * hot), KbMix(KB_CHIP, acc, 0.22f), on);
+                    COLORREF edge = KbMix(KbMix(KB_LINE, KB_TEXT_DIM, hot), acc, on);
+                    KbFillRound(g, r, (float)KbPx(8), fill);
+                    KbStrokeRound(g, r, (float)KbPx(8), edge, (BYTE)(160 + 80 * on));
+                }
             }
         } else if (tab == 1) {
 
@@ -4345,12 +4424,24 @@ static void KbPaint(HWND hwnd) {
         KbText(dc, keyText, face, g_kbFontBtn, capMode ? accHi : KB_TEXT, DT_CENTER);
         KbText(dc, capMode ? L"Esc to cancel" : L"Change key", KbRect(KB_CHANGE), g_kbFontBtn,
             capMode ? accHi : KbMix(KB_TEXT_DIM, KB_TEXT, g_kbHot[KB_CHANGE]), DT_CENTER);
-        KbText(dc, L"Enabled modes", { modeCard.left + KbPx(18), modeCard.top + KbPx(12), modeCard.right - KbPx(16), modeCard.top + KbPx(34) }, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
+        KbText(dc, L"Enabled modes", { modeCard.left + KbPx(18), modeCard.top + KbPx(8), modeCard.right - KbPx(16), modeCard.top + KbPx(26) }, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
+        KbText(dc, L"Press + then a letter. Click one to remove it.", { modeCard.left + KbPx(18), modeCard.top + KbPx(26), modeCard.right - KbPx(8), modeCard.top + KbPx(46) }, g_kbFontTiny, KB_TEXT_FAINT, DT_LEFT);
         for (int i = 0; i < 5; i++) {
             COLORREF c = KB_TEXT_DIM;
-            if (i > 0) c = KbMix(KbMix(KB_TEXT_FAINT, KB_TEXT, g_kbHot[KB_MODE_X + i - 1]), accHi, ((g_kbMask >> (i - 1)) & 1u));
+            if (i > 0) c = KbMix(KbMix(KB_TEXT_FAINT, KB_TEXT, g_kbHot[KB_MODE_X + i - 1]), accHi, (g_kbMask & ModeBit(MODE_LETTERS[i - 1])) ? 1.0f : 0.0f);
             if (i == activeChip) c = KB_TEXT;
             KbText(dc, modeNames[i], chip[i], g_kbFontChip, c, DT_CENTER);
+        }
+        {
+            const int extras = ExtraCount(g_kbMask);
+            for (int i = 0; i < extras; i++) {
+                char letter = ExtraLetter(g_kbMask, i);
+                wchar_t label[2] = { (wchar_t)letter, 0 };
+                COLORREF c = g_mode.load() == letter ? KB_TEXT : KbMix(accHi, KB_TEXT, g_kbHot[KB_EXTRA_0 + i]);
+                KbText(dc, label, KbExtraRect(i), g_kbFontChip, c, DT_CENTER);
+            }
+            KbText(dc, capLetter ? L"..." : L"+", KbExtraRect(extras), g_kbFontChip,
+                capLetter ? accHi : KbMix(KB_TEXT_DIM, KB_TEXT, g_kbHot[KB_MODE_ADD]), DT_CENTER);
         }
         if (g_kbMsgKind == KB_MSG_ERROR)
             KbText(dc, g_kbMsg, { KbPx(KbContentX()), KbPx(KB_CLIENT_H - KB_FOOTER_H - 78), KbPx(KbContentX() + 420), KbPx(KB_CLIENT_H - KB_FOOTER_H - 58) }, g_kbFontTiny, KB_ERROR, DT_LEFT);
@@ -4519,7 +4610,8 @@ static void KbPaint(HWND hwnd) {
 
 static void KbRefreshMsg() {
     if (g_kbCapturing) {
-        g_kbMsg = g_kbCapTarget == CAP_MODE ? L"Press a key or side mouse button. Esc cancels."
+        g_kbMsg = g_kbCapTarget == CAP_LETTER ? L"Press the letter to add. Esc cancels."
+            : g_kbCapTarget == CAP_MODE ? L"Press a key or side mouse button. Esc cancels."
             : L"Press a key or side mouse button. Backspace clears it, Esc cancels.";
         g_kbMsgKind = KB_MSG_NEW;
         return;
@@ -4685,7 +4777,20 @@ static void KbSetMacroSpeed(HWND hwnd, int i) {
     KbRepaint(hwnd);
 }
 static void KbToggleMode(HWND hwnd, int i) {
-    unsigned next = g_kbMask ^ (1u << i);
+    unsigned next = g_kbMask ^ ModeBit(MODE_LETTERS[i]);
+    if (next == 0) {
+        g_kbMsg = L"Keep at least one mode on.";
+        g_kbMsgKind = KB_MSG_ERROR;
+    } else {
+        g_kbMask = next;
+        KbRefreshMsg();
+    }
+    KbRepaint(hwnd);
+}
+static void KbRemoveExtra(HWND hwnd, int index) {
+    char letter = ExtraLetter(g_kbMask, index);
+    if (!letter) return;
+    unsigned next = g_kbMask & ~ModeBit(letter);
     if (next == 0) {
         g_kbMsg = L"Keep at least one mode on.";
         g_kbMsgKind = KB_MSG_ERROR;
@@ -4709,8 +4814,8 @@ static void KbToggleSwitch(HWND hwnd, int which) {
 }
 static char KbPreviewMode() {
     char m = g_mode.load();
-    for (int i = 0; i < 4 && !m; i++) if ((g_kbMask >> i) & 1) m = MODE_LETTERS[i];
-    return m;
+    if (m && ModeEnabled(m, g_kbMask)) return m;
+    return FirstMode(g_kbMask);
 }
 static void KbPreviewTip() {
     ShowModeTipStyle(g_kbOpts.tipStyle, KbPreviewMode(), g_kbOpts.accent, g_kbMask, g_kbOpts.tipMs);
@@ -4824,9 +4929,30 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         }
         break;
     case WM_APP_KEY_CAPTURED: {
-        const int tab = g_kbCapTarget == CAP_MODE ? 0 : g_kbCapTarget == CAP_HIDE ? 3 : 5;
+        const int tab = (g_kbCapTarget == CAP_MODE || g_kbCapTarget == CAP_LETTER) ? 0 : g_kbCapTarget == CAP_HIDE ? 3 : 5;
         if (!g_kbCapturing || g_kbTab != tab) return 0;
         const DWORD vk = (DWORD)wp;
+        if (g_kbCapTarget == CAP_LETTER) {
+            if (vk == VK_ESCAPE) {
+                g_kbCapturing = false;
+                KbRefreshMsg();
+            } else if (vk >= 'A' && vk <= 'Z' && vk != SORU_VK) {
+                unsigned bit = ModeBit((char)vk);
+                if (g_kbMask & bit) {
+                    g_kbMsg = std::wstring(1, (wchar_t)vk) + L" is already on.";
+                    g_kbMsgKind = KB_MSG_NEW;
+                } else {
+                    g_kbMask |= bit;
+                    KbRefreshMsg();
+                }
+                g_kbCapturing = false;
+            } else {
+                g_kbMsg = L"Press a letter. R stays the Soru key.";
+                g_kbMsgKind = KB_MSG_ERROR;
+            }
+            KbRepaint(hwnd);
+            return 0;
+        }
         const DWORD hide = (DWORD)g_kbOpts.hideKey, pause = g_kbOpts.macroToggleKey, fx = g_kbOpts.fxKey;
         bool allowed = false;
         switch (g_kbCapTarget) {
@@ -4917,6 +5043,8 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         if (pressed && pressed == KbHit((int)(short)LOWORD(lp), (int)(short)HIWORD(lp))) {
             if (pressed >= KB_TAB_0 && pressed <= KB_TAB_5) KbSetTab(hwnd, pressed - KB_TAB_0);
             else if (pressed >= KB_MODE_X && pressed <= KB_MODE_V) KbToggleMode(hwnd, pressed - KB_MODE_X);
+            else if (pressed == KB_MODE_ADD) KbToggleCapture(hwnd, CAP_LETTER);
+            else if (pressed >= KB_EXTRA_0 && pressed <= KB_EXTRA_21) KbRemoveExtra(hwnd, pressed - KB_EXTRA_0);
             else if (pressed >= KB_STY_0 && pressed <= KB_STY_3) KbSetStyle(hwnd, pressed - KB_STY_0);
             else if (pressed >= KB_IND_0 && pressed <= KB_IND_4) KbSetIndicator(hwnd, pressed - KB_IND_0);
             else if (pressed == KB_SW_STATUS) KbToggleSwitch(hwnd, 0);
@@ -5133,8 +5261,10 @@ static void DetectionLoop() {
         }
         SendKeyPress(mode);
         DBG("lo hizo -> " << ModeName(mode) << " (" << how << ")\n");
+        bool counted = false;
         for (int i = 0; i < 4; i++)
-            if (MODE_LETTERS[i] == mode) g_stats.sent[i]++;
+            if (MODE_LETTERS[i] == mode) { g_stats.sent[i]++; counted = true; }
+        if (!counted) g_stats.sentOther++;
         g_stats.lastMode = mode;
         g_stats.lastGapMs = (int)gapMs;
         g_stats.lastTick = now ? now : 1;
@@ -5345,12 +5475,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HMENU modes = CreatePopupMenu();
             {
                 char cur = g_mode.load();
-                unsigned mask = g_modeMask.load();
+                char letters[26];
+                int n = AppendModes(letters, 26, g_modeMask.load());
                 AppendMenuW(modes, MF_STRING | (cur == 0 ? MF_CHECKED : 0), IDM_MODE_BASE, L"OFF");
-                for (int i = 0; i < 4; i++) {
-                    if (!((mask >> i) & 1)) continue;
-                    wchar_t label[2] = { (wchar_t)MODE_LETTERS[i], 0 };
-                    AppendMenuW(modes, MF_STRING | (cur == MODE_LETTERS[i] ? MF_CHECKED : 0), IDM_MODE_BASE + 1 + i, label);
+                for (int i = 0; i < n; i++) {
+                    wchar_t label[2] = { (wchar_t)letters[i], 0 };
+                    AppendMenuW(modes, MF_STRING | (cur == letters[i] ? MF_CHECKED : 0), IDM_MODE_BASE + 1 + i, label);
                 }
             }
             AppendMenuW(menu, MF_POPUP, (UINT_PTR)modes, L"Set mode");
@@ -5380,9 +5510,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SaveSettings();
             ShowTip(g_opts.useAttr ? L"LastSoru backup on" : L"LastSoru backup off", STATUS_TIP_MS);
         }
-        else if (LOWORD(wp) >= IDM_MODE_BASE && LOWORD(wp) <= IDM_MODE_BASE + 4) {
+        else if (LOWORD(wp) >= IDM_MODE_BASE && LOWORD(wp) <= IDM_MODE_BASE + 26) {
             int i = LOWORD(wp) - IDM_MODE_BASE;
-            AnnounceMode(i == 0 ? 0 : MODE_LETTERS[i - 1]);
+            if (i == 0) AnnounceMode(0);
+            else {
+                char letters[26];
+                int n = AppendModes(letters, 26, g_modeMask.load());
+                if (i - 1 < n) AnnounceMode(letters[i - 1]);
+            }
         }
         return 0;
     case WM_APP_FIRED:
@@ -5550,11 +5685,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     }
 
     g_keyConfigured = LoadSettings();
-    if (!g_mode.load()) {
-        unsigned mask = g_modeMask.load();
-        for (int i = 0; i < 4; i++)
-            if ((mask >> i) & 1) { g_mode.store(MODE_LETTERS[i]); break; }
-    }
+    if (!g_mode.load()) g_mode.store(FirstMode(g_modeMask.load()));
     ResetStats();
     OpenKeybindDialog(!g_keyConfigured);
 
