@@ -31,6 +31,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <deque>
 #include <iostream>
@@ -50,6 +51,7 @@ using std::max;
 #pragma comment(lib, "gdiplus.lib")
 #include "json.hpp"
 using json = nlohmann::json;
+#include "profile_resources.h"
 
 struct Offsets {
     uintptr_t VisualEngine_Pointer       = 0;
@@ -158,7 +160,9 @@ struct Opts {
     int hideKey = 0;
     unsigned macros = 0;
     int macroSpeed = MACRO_PACED;
+    int macroConfig = -1;
     DWORD macroToggleKey = 0;
+    DWORD fxKey = 0;
 };
 static Opts g_opts;
 static int g_winX = INT_MIN, g_winY = INT_MIN;
@@ -247,6 +251,9 @@ constexpr UINT WM_APP_HOOK_READY = WM_APP + 13;
 static HWND g_mainHwnd = nullptr;
 static HWND g_kbHwnd = nullptr;
 static std::atomic<bool> g_kbIsFg{ false };
+static std::atomic<bool> g_kbCapturing{ false };
+static std::atomic<DWORD> g_macroToggleVk{ 0 }, g_fxVk{ 0 };
+static std::atomic<bool> g_profilePromptOpen{ false };
 static std::mutex g_statusMutex;
 static std::wstring g_status = L"Waiting for Roblox";
 
@@ -888,7 +895,7 @@ static bool HttpGetTextBounded(const std::wstring& host, const std::wstring& pat
     return result.first;
 }
 
-constexpr const wchar_t* APP_VERSION = L"1.0.1";
+constexpr const wchar_t* APP_VERSION = L"1.0.4";
 constexpr const wchar_t* UPDATE_API_HOST = L"api.github.com";
 constexpr const wchar_t* UPDATE_API_PATH = L"/repos/zxnkyzzzzz/metasoru/releases/latest";
 constexpr const char* UPDATE_URL_PREFIX = "https://github.com/zxnkyzzzzz/metasoru/releases/download/";
@@ -1271,14 +1278,17 @@ static bool IsAllowedModeKey(DWORD vk) {
     return vk > 0 && vk < 0xFF && vk != VK_PACKET && vk != SORU_VK && !IsModifierVk(vk)
         && vk != VK_LBUTTON && vk != VK_RBUTTON;
 }
-static bool IsAllowedMacroToggleKey(DWORD vk, DWORD modeKey, DWORD hideKey) {
+static bool IsAllowedMacroShortcut(DWORD vk, DWORD modeKey, DWORD hideKey) {
     if (!IsAllowedModeKey(vk) || vk == VK_ESCAPE || vk == VK_BACK || vk == VK_PAUSE ||
         vk == modeKey || vk == hideKey) return false;
     for (const MacroKey& macro : MACRO_KEYS)
         if (macro.vk == vk) return false;
     return true;
 }
+static bool IsSideMouseKey(DWORD vk) { return vk == VK_XBUTTON1 || vk == VK_XBUTTON2; }
 static std::wstring KeyName(DWORD vk) {
+    if (vk == VK_XBUTTON1) return L"Mouse 4";
+    if (vk == VK_XBUTTON2) return L"Mouse 5";
     if (vk == VK_PAUSE) return L"Pause";
     if (vk == VK_NUMLOCK) return L"Num Lock";
     if (vk == VK_SNAPSHOT) return L"Print Screen";
@@ -1307,7 +1317,61 @@ static bool IsTypingKey(DWORD vk) {
     return false;
 }
 
-static std::string SerializeSettings(DWORD vk, unsigned mask, const Opts& o) {
+struct MacroConfig {
+    std::wstring name;
+    unsigned macros;
+    int speed;
+};
+constexpr int MAX_MACRO_CONFIGS = 64;
+constexpr int MAX_MACRO_CONFIG_NAME = 40;
+static std::vector<MacroConfig> g_macroConfigs;
+
+static int FindMacroConfig(const std::vector<MacroConfig>& configs, const std::wstring& name) {
+    for (int i = 0; i < (int)configs.size(); ++i)
+        if (CompareStringOrdinal(configs[i].name.c_str(), -1, name.c_str(), -1, TRUE) == CSTR_EQUAL) return i;
+    return -1;
+}
+static std::string MacroNameToUtf8(const std::wstring& name) {
+    const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(), (int)name.size(), nullptr, 0, nullptr, nullptr);
+    if (!size) return {};
+    std::string result(size, '\0');
+    WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(), (int)name.size(), result.data(), size, nullptr, nullptr);
+    return result;
+}
+static bool IsMacroConfigName(const std::wstring& name) {
+    return !name.empty() && name.size() <= MAX_MACRO_CONFIG_NAME &&
+        std::none_of(name.begin(), name.end(), [](wchar_t c) { return c < L' ' || c == 0x7f; }) &&
+        !MacroNameToUtf8(name).empty();
+}
+static std::wstring MacroNameFromUtf8(const std::string& name) {
+    if (name.empty() || name.size() > MAX_MACRO_CONFIG_NAME * 4) return {};
+    const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), (int)name.size(), nullptr, 0);
+    if (!size) return {};
+    std::wstring result(size, L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), (int)name.size(), result.data(), size);
+    return TrimW(std::move(result));
+}
+static std::vector<MacroConfig> ParseMacroConfigs(const std::string& body) {
+    constexpr char prefix[] = "\nMacroProfiles=";
+    const size_t marker = body.find(prefix);
+    if (marker == std::string::npos) return {};
+    const size_t start = marker + sizeof(prefix) - 1;
+    const auto profiles = json::parse(body.substr(start, body.find('\n', start) - start), nullptr, false);
+    if (!profiles.is_array() || profiles.size() > MAX_MACRO_CONFIGS) return {};
+    std::vector<MacroConfig> result;
+    for (const auto& entry : profiles) {
+        if (!entry.is_object() || !entry.contains("name") || !entry["name"].is_string() ||
+            !entry.contains("macros") || !entry["macros"].is_number_unsigned() ||
+            !entry.contains("speed") || !entry["speed"].is_number_unsigned()) return {};
+        auto name = MacroNameFromUtf8(entry["name"].get_ref<const std::string&>());
+        const auto macros = entry["macros"].get<uint64_t>(), speed = entry["speed"].get<uint64_t>();
+        if (!IsMacroConfigName(name) || FindMacroConfig(result, name) >= 0 || macros > ALL_MACROS || speed >= MACRO_SPEED_COUNT) return {};
+        result.push_back({ std::move(name), (unsigned)macros, (int)speed });
+    }
+    return result;
+}
+
+static std::string SerializeSettings(DWORD vk, unsigned mask, const Opts& o, const std::vector<MacroConfig>& configs) {
     std::string modes;
     for (int i = 0; i < 4; i++)
         if ((mask >> i) & 1) modes += MODE_LETTERS[i];
@@ -1320,16 +1384,23 @@ static std::string SerializeSettings(DWORD vk, unsigned mask, const Opts& o) {
         "\nAutoUpdate=" + (o.autoUpdate ? "1" : "0") + "\nAccent=" + std::to_string(o.accent) + "\nAccentN=7" +
         "\nUseAttr=" + (o.useAttr ? "1" : "0") + "\nHideKey=" + std::to_string(o.hideKey) +
         "\nMacros=" + std::to_string(o.macros) + "\nMacroSpeed=" + std::to_string(o.macroSpeed) +
-        "\nMacroToggleKey=" + std::to_string(o.macroToggleKey) + "\n";
+        "\nMacroToggleKey=" + std::to_string(o.macroToggleKey) +
+        "\nFxKey=" + std::to_string(o.fxKey) + "\n";
     if (o.rememberPos && g_winX != INT_MIN && g_winY != INT_MIN)
         s += "WinX=" + std::to_string(g_winX) + "\nWinY=" + std::to_string(g_winY) + "\n";
+    if (!configs.empty()) {
+        json profiles = json::array();
+        for (const auto& config : configs)
+            profiles.push_back({ {"name", MacroNameToUtf8(config.name)}, {"macros", config.macros}, {"speed", config.speed} });
+        s += "MacroConfigIndex=" + std::to_string(o.macroConfig) + "\nMacroProfiles=" + profiles.dump() + "\n";
+    }
     return s;
 }
 static bool OptsEqual(const Opts& a, const Opts& b) {
     return a.tipStyle == b.tipStyle && a.tipMs == b.tipMs && a.indicator == b.indicator && a.rWindowMs == b.rWindowMs &&
            a.matchMs == b.matchMs && a.cooldownMs == b.cooldownMs && a.statusTip == b.statusTip &&
            a.rememberPos == b.rememberPos && a.autoUpdate == b.autoUpdate && a.accent == b.accent && a.useAttr == b.useAttr && a.hideKey == b.hideKey &&
-           a.macros == b.macros && a.macroSpeed == b.macroSpeed && a.macroToggleKey == b.macroToggleKey;
+           a.macros == b.macros && a.macroSpeed == b.macroSpeed && a.macroToggleKey == b.macroToggleKey && a.fxKey == b.fxKey && a.macroConfig == b.macroConfig;
 }
 static bool ParseInt(const std::string& body, const char* key, long& v) {
     size_t p = body.find(key);
@@ -1390,7 +1461,10 @@ static bool ParseSettings(const std::string& body, DWORD& vk, unsigned& mask, ch
     if (ParseInt(body, "Macros=", v) && v >= 0 && v <= (long)ALL_MACROS) o.macros = (unsigned)v;
     if (ParseInt(body, "MacroSpeed=", v) && v >= MACRO_PACED && v < MACRO_SPEED_COUNT) o.macroSpeed = (int)v;
     if (ParseInt(body, "MacroToggleKey=", v) && v > 0 && v < 0xFF &&
-        IsAllowedMacroToggleKey((DWORD)v, vk, (DWORD)o.hideKey)) o.macroToggleKey = (DWORD)v;
+        IsAllowedMacroShortcut((DWORD)v, vk, (DWORD)o.hideKey)) o.macroToggleKey = (DWORD)v;
+    if (ParseInt(body, "\nFxKey=", v) && v > 0 && v < 0xFF && (DWORD)v != o.macroToggleKey &&
+        IsAllowedMacroShortcut((DWORD)v, vk, (DWORD)o.hideKey)) o.fxKey = (DWORD)v;
+    if (ParseInt(body, "\nMacroConfigIndex=", v) && v >= 0 && v < MAX_MACRO_CONFIGS) o.macroConfig = (int)v;
     o.tipMs = ParseRanged(body, "TipMs=", RANGE_TIP_MS);
     o.rWindowMs = ParseRanged(body, "RWindow=", RANGE_R_MS);
     o.matchMs = ParseRanged(body, "MatchWindow=", RANGE_MATCH_MS);
@@ -1407,6 +1481,8 @@ static void SyncTiming(const Opts& o) {
     g_matchMs.store(o.matchMs);
     g_cooldownMs.store(o.cooldownMs);
     g_autoUpdateOn.store(o.autoUpdate);
+    g_macroToggleVk.store(o.macroToggleKey);
+    g_fxVk.store(o.fxKey);
     g_useAttrOn.store(o.useAttr);
 }
 static bool LoadSettings() {
@@ -1415,21 +1491,34 @@ static bool LoadSettings() {
     unsigned mask = ALL_MODES;
     char mode = 0;
     Opts o;
-    if (!ReadFileAllW(SettingsPath(), body) || !ParseSettings(body, vk, mask, mode, o)) return false;
+    if (!ReadFileAllW(SettingsPath(), body)) return false;
+    const std::string values = body.substr(0, body.find("\nMacroProfiles="));
+    if (!ParseSettings(values, vk, mask, mode, o)) return false;
+    g_macroConfigs = ParseMacroConfigs(body);
+    if (o.macroConfig >= (int)g_macroConfigs.size()) o.macroConfig = -1;
+    if (o.macroConfig >= 0 && (o.macros != g_macroConfigs[o.macroConfig].macros ||
+        o.macroSpeed != g_macroConfigs[o.macroConfig].speed)) o.macroConfig = -1;
     g_modeVk.store(vk);
     g_modeMask.store(mask);
     if (mode && ModeEnabled(mode, mask)) g_mode.store(mode);
     g_opts = o;
     g_hideVk.store((DWORD)o.hideKey);
     SyncTiming(o);
-    ParseWindowPos(body, g_winX, g_winY);
+    ParseWindowPos(values, g_winX, g_winY);
     return true;
 }
-static void SaveSettings() {
-    std::wstring dir = GetCacheDir();
-    if (dir.empty()) return;
+static bool WriteSettings(DWORD vk, unsigned mask, const Opts& opts, const std::vector<MacroConfig>& configs) {
+    const std::wstring dir = GetCacheDir();
+    if (dir.empty()) return false;
     SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-    WriteFileAllW(SettingsPath(), SerializeSettings(g_modeVk.load(), g_modeMask.load(), g_opts));
+    const std::wstring path = dir + L"\\settings.cfg", temp = path + L".tmp";
+    if (!StageFile(temp, SerializeSettings(vk, mask, opts, configs))) return false;
+    if (MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    DeleteFileW(temp.c_str());
+    return false;
+}
+static void SaveSettings() {
+    WriteSettings(g_modeVk.load(), g_modeMask.load(), g_opts, g_macroConfigs);
 }
 
 static std::wstring JsonVersion(const std::string& body) {
@@ -2546,8 +2635,7 @@ static void CycleMode() {
     AnnounceMode(NextMode(g_mode.load(), g_modeMask.load()));
 }
 
-static bool g_modeKeyHeld = false;
-static bool g_hideKeyHeld = false;
+static DWORD g_modeKeyHeld = 0, g_hideKeyHeld = 0;
 static DWORD g_soruScan = 0;
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
@@ -2584,10 +2672,15 @@ static std::atomic<uint8_t> g_macroSwallow[MACRO_COUNT]{};
 constexpr UINT WM_MACRO_DOWN = WM_APP + 40;
 constexpr UINT WM_MACRO_UP = WM_APP + 41;
 constexpr UINT WM_MACRO_HALT = WM_APP + 42;
+constexpr UINT WM_MACRO_FX = WM_APP + 43;
+constexpr std::chrono::milliseconds FX_DELAY{ 15 };
+static HWND g_fxWindow = nullptr;
+static MacroClock::time_point g_fxNext{};
 static HHOOK g_mouseHook = nullptr;
 static HINSTANCE g_hookInst = nullptr;
-static bool g_macrosPaused = false;
-static DWORD g_macroToggleHeld = 0;
+static std::atomic<bool> g_macrosPaused{ false };
+static DWORD g_macroToggleHeld = 0, g_fxHeld = 0;
+static bool g_sideCaptured[2]{};
 static HWND g_macroFgOverride = nullptr;
 static UINT (WINAPI *g_sendInput)(UINT, LPINPUT, int) = &SendInput;
 
@@ -2619,7 +2712,7 @@ static bool TrackMacroToggleKey(DWORD vk, bool down) {
         if (!down) g_macroToggleHeld = 0;
         return true;
     }
-    if (!down || !g_opts.macroToggleKey || vk != g_opts.macroToggleKey || !g_mainHwnd ||
+    if (!down || vk != g_macroToggleVk.load() || !g_mainHwnd ||
         MacroModifiersDown() || (GetAsyncKeyState(VK_SHIFT) & 0x8000) ||
         (g_kbHwnd && GetForegroundWindow() == g_kbHwnd)) return false;
     if (!PostMessageW(g_mainHwnd, WM_APP_TOGGLE_MACROS, 0, 0)) return false;
@@ -2692,6 +2785,7 @@ static void StopMacro(HeldMacro& state, DWORD vk) {
     state.window = nullptr;   // held/take stay set so the physical release is still swallowed
 }
 static void StopMacroRepeats() {
+    g_fxWindow = nullptr;
     if (g_macroTimer) CancelWaitableTimer(g_macroTimer);
     for (int i = 0; i < MACRO_COUNT; ++i) {
         StopMacro(g_heldMacros[i], MACRO_KEYS[i].vk);
@@ -2774,10 +2868,44 @@ static bool TrackMacro(DWORD vk, bool down, const POINT* pointer = nullptr) {
     }
     return false;
 }
+static void ScheduleNextMacroTick() {
+    auto next = g_fxWindow ? g_fxNext : MacroClock::time_point::max();
+    for (const HeldMacro& state : g_heldMacros)
+        if (state.window) next = std::min(next, state.nextEdge);
+    if (next != MacroClock::time_point::max()) ScheduleMacroTick(next);
+}
+static void StartFx(DWORD trigger, HWND target) {
+    if (g_fxWindow || !g_macroTimer || g_macrosPaused || g_fxVk.load() != trigger ||
+        target != MacroForeground() || !IsMacroWindow(target) || MacroModifiersDown()) return;
+    if (!SendMacroTap('F')) return;
+    g_fxWindow = target;
+    g_fxNext = MacroClock::now() + FX_DELAY;
+    ScheduleNextMacroTick();
+}
+static bool TrackFxKey(DWORD vk, bool down) {
+    if (!vk) return false;
+    if (g_fxHeld == vk) {
+        if (!down) g_fxHeld = 0;
+        return true;
+    }
+    if (!down || vk != g_fxVk.load() || g_macrosPaused || !g_macroAsync.load() ||
+        MacroModifiersDown() || (GetAsyncKeyState(VK_SHIFT) & 0x8000)) return false;
+    const HWND target = MacroForeground();
+    if (!IsMacroWindow(target) || !PostThreadMessageW(g_macroThreadId, WM_MACRO_FX, vk, (LPARAM)target)) return false;
+    g_fxHeld = vk;
+    return true;
+}
 static void TickMacros() {
     const HWND foreground = MacroForeground();
     const bool modifiers = MacroModifiersDown();
     const auto now = MacroClock::now();
+    if (g_fxWindow) {
+        if (g_fxWindow != foreground || modifiers || g_macrosPaused) g_fxWindow = nullptr;
+        else if (now >= g_fxNext) {
+            g_fxWindow = nullptr;
+            SendMacroTap('X');
+        }
+    }
     for (int i = 0; i < MACRO_COUNT; ++i) {
         HeldMacro& state = g_heldMacros[i];
         if (!state.window) continue;
@@ -2800,10 +2928,7 @@ static void TickMacros() {
         if (state.nextEdge > now) continue;
         SendMacroStep(state, vk);
     }
-    auto next = MacroClock::time_point::max();
-    for (const HeldMacro& state : g_heldMacros)
-        if (state.window) next = std::min(next, state.nextEdge);
-    if (next != MacroClock::time_point::max()) ScheduleMacroTick(next);
+    ScheduleNextMacroTick();
 }
 
 struct MacroTestEvent { DWORD vk; bool up; bool mouse; };
@@ -2930,58 +3055,85 @@ static int RunMacroSelfTest() {
 }
 
 
+static bool TrackModeOrHide(DWORD vk, bool down) {
+    if (!vk) return false;
+    const bool hiding = g_hideKeyHeld == vk;
+    const bool cycling = g_modeKeyHeld == vk;
+    const bool side = IsSideMouseKey(vk);
+    if (!down) {
+        if (hiding) g_hideKeyHeld = 0;
+        if (cycling) g_modeKeyHeld = 0;
+        return cycling || (hiding && side);
+    }
+    if (cycling || (hiding && side)) return true;
+    bool swallow = false;
+    if (!hiding && vk == g_hideVk.load() && PostMessageW(g_mainHwnd, WM_APP_TOGGLE_TASKBAR, 0, 0)) {
+        g_hideKeyHeld = vk;
+        swallow = side;
+    }
+    if (vk != g_modeVk.load() || !PostMessageW(g_mainHwnd, WM_APP_CYCLE_MODE, 0, 0)) return swallow;
+    g_modeKeyHeld = vk;
+    return true;
+}
+
 static LRESULT CALLBACK KeyboardHook(int code, WPARAM wp, LPARAM lp) {
     if (code != HC_ACTION) return CallNextHookEx(nullptr, code, wp, lp);
     auto* k = (const KBDLLHOOKSTRUCT*)lp;
     if (k->dwExtraInfo == MACRO_INPUT_TAG || k->dwExtraInfo == SORU_INPUT_TAG || (k->flags & LLKHF_INJECTED))
         return CallNextHookEx(nullptr, code, wp, lp);
     bool down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
+    if (!down && (TrackMacroToggleKey(k->vkCode, false) || TrackFxKey(k->vkCode, false) ||
+        TrackModeOrHide(k->vkCode, false))) return 1;
 
     if (down && (k->vkCode == SORU_VK || (g_soruScan && k->scanCode == g_soruScan && !(k->flags & LLKHF_EXTENDED)))) {
         DWORD pid = g_robloxPid.load();
         if (pid && RobloxIsForeground(pid)) g_lastRPress.store(GetTickCount());
     }
 
+    if (g_profilePromptOpen.load(std::memory_order_relaxed) && g_kbHwnd) {
+        const HWND foreground = GetForegroundWindow();
+        if (foreground == g_kbHwnd || GetAncestor(foreground, GA_ROOTOWNER) == g_kbHwnd)
+            return CallNextHookEx(nullptr, code, wp, lp);
+    }
     if (g_kbHwnd && g_kbIsFg.load(std::memory_order_relaxed) && !(k->flags & LLKHF_ALTDOWN)) {
         if (down) PostMessageW(g_kbHwnd, WM_APP_KEY_CAPTURED, k->vkCode, 0);
         if (!IsModifierVk(k->vkCode)) return 1;
         return CallNextHookEx(nullptr, code, wp, lp);
     }
 
-    if (TrackMacroToggleKey(k->vkCode, down)) return 1;
-    if (TrackMacro(k->vkCode, down)) return 1;
-
-    DWORD hideVk = g_hideVk.load();
-    if (hideVk && k->vkCode == hideVk) {
-        if (down && !g_hideKeyHeld) PostMessageW(g_mainHwnd, WM_APP_TOGGLE_TASKBAR, 0, 0);
-        g_hideKeyHeld = down;
-    }
-
-    if (k->vkCode == g_modeVk.load()) {
-        if (down && !g_modeKeyHeld) PostMessageW(g_mainHwnd, WM_APP_CYCLE_MODE, 0, 0);
-        g_modeKeyHeld = down;
-        return 1;
-    }
+    if (TrackMacroToggleKey(k->vkCode, down) || TrackFxKey(k->vkCode, down) || TrackMacro(k->vkCode, down) ||
+        TrackModeOrHide(k->vkCode, down)) return 1;
     return CallNextHookEx(nullptr, code, wp, lp);
+}
+
+static bool TrackSideButton(WORD button, bool down) {
+    if (button != XBUTTON1 && button != XBUTTON2) return false;
+    const int index = button == XBUTTON1 ? 0 : 1;
+    const DWORD vk = button == XBUTTON1 ? VK_XBUTTON1 : VK_XBUTTON2;
+    if (g_sideCaptured[index]) {
+        if (!down) g_sideCaptured[index] = false;
+        return true;
+    }
+    if (!down) return TrackMacroToggleKey(vk, false) || TrackFxKey(vk, false) || TrackModeOrHide(vk, false);
+    if (g_profilePromptOpen.load()) return false;
+    if (g_kbHwnd && g_kbIsFg.load()) {
+        if (!g_kbCapturing.load() || !PostMessageW(g_kbHwnd, WM_APP_KEY_CAPTURED, vk, 0)) return false;
+        g_sideCaptured[index] = true;
+        return true;
+    }
+    return TrackMacroToggleKey(vk, true) || TrackFxKey(vk, true) || TrackModeOrHide(vk, true);
 }
 
 static LRESULT CALLBACK MouseHook(int code, WPARAM wp, LPARAM lp) {
-    if (code != HC_ACTION || (wp != WM_LBUTTONDOWN && wp != WM_LBUTTONUP))
-        return CallNextHookEx(nullptr, code, wp, lp);
-    auto* m = (const MSLLHOOKSTRUCT*)lp;
+    if (code != HC_ACTION || (wp != WM_XBUTTONDOWN && wp != WM_XBUTTONUP &&
+        wp != WM_LBUTTONDOWN && wp != WM_LBUTTONUP)) return CallNextHookEx(nullptr, code, wp, lp);
+    const auto* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
     if (m->dwExtraInfo == MACRO_INPUT_TAG || (m->flags & LLMHF_INJECTED))
         return CallNextHookEx(nullptr, code, wp, lp);
-    if (TrackMacro(VK_LBUTTON, wp == WM_LBUTTONDOWN, &m->pt)) return 1;
+    if (wp == WM_XBUTTONDOWN || wp == WM_XBUTTONUP) {
+        if (TrackSideButton(HIWORD(m->mouseData), wp == WM_XBUTTONDOWN)) return 1;
+    } else if (TrackMacro(VK_LBUTTON, wp == WM_LBUTTONDOWN, &m->pt)) return 1;
     return CallNextHookEx(nullptr, code, wp, lp);
-}
-static void SyncMouseHook() {
-    bool want = !g_macrosPaused && (g_opts.macros & (1u << 6));
-    if (want && !g_mouseHook && g_hookInst)
-        g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHook, g_hookInst, 0);
-    else if (!want && g_mouseHook) {
-        UnhookWindowsHookEx(g_mouseHook);
-        g_mouseHook = nullptr;
-    }
 }
 
 static void ForceCapsLockOff() {
@@ -2995,15 +3147,10 @@ static void ForceCapsLockOff() {
 }
 
 static std::atomic<DWORD> g_hookThreadId{ 0 };
-constexpr UINT WM_HOOK_SYNC = WM_APP + 30;
 constexpr UINT WM_HOOK_STOP = WM_APP + 31;
 
-static void HookRequest(UINT msg) {
-    if (msg == WM_HOOK_STOP) {
-        if (g_macroThreadId) PostThreadMessageW(g_macroThreadId, WM_HOOK_STOP, 0, 0);
-        return;
-    }
-    if (const DWORD id = g_hookThreadId.load()) PostThreadMessageW(id, msg, 0, 0);
+static void RequestMacroStop() {
+    if (g_macroThreadId) PostThreadMessageW(g_macroThreadId, WM_HOOK_STOP, 0, 0);
 }
 static void ApplySettings(DWORD vk, unsigned mask, const Opts& opts) {
     g_modeVk.store(vk);
@@ -3014,8 +3161,7 @@ static void ApplySettings(DWORD vk, unsigned mask, const Opts& opts) {
     g_opts.autoUpdate = true;
     g_hideVk.store((DWORD)g_opts.hideKey);
     SyncTiming(g_opts);
-    HookRequest(WM_HOOK_STOP);
-    g_modeKeyHeld = false;
+    RequestMacroStop();
     g_keyConfigured = true;
     SaveSettings();
     char cur = g_mode.load();
@@ -3023,7 +3169,6 @@ static void ApplySettings(DWORD vk, unsigned mask, const Opts& opts) {
     if (vk == VK_CAPITAL) ForceCapsLockOff();
     IndicatorSet(opts.indicator, g_mode.load(), opts.accent);
     UpdateTray(NIM_MODIFY);
-    HookRequest(WM_HOOK_SYNC);
 }
 
 static COLORREF KB_BG_TOP     = RGB(14, 14, 16);
@@ -3096,10 +3241,12 @@ enum {
     KB_ACC_0, KB_ACC_1, KB_ACC_2, KB_ACC_3, KB_ACC_4, KB_ACC_5, KB_ACC_6, KB_RESET,
     KB_STATS_RESET,
     KB_MAC_0, KB_MAC_1, KB_MAC_2, KB_MAC_3, KB_MAC_4, KB_MAC_5, KB_MAC_6, KB_MAC_7,
-    KB_MSPD_0, KB_MSPD_1, KB_MSPD_2, KB_MKEY,
+    KB_MSPD_0, KB_MSPD_1, KB_MSPD_2, KB_MKEY, KB_FXKEY,
+    KB_PROFILE_PICK, KB_PROFILE_CREATE, KB_PROFILE_SAVE, KB_PROFILE_DELETE,
     KB_NELEM
 };
 enum { KB_MSG_NOTE = 0, KB_MSG_NEW, KB_MSG_ERROR };
+enum { CAP_MODE, CAP_HIDE, CAP_PAUSE, CAP_FX };
 static const wchar_t* KB_TAB_NAMES[KB_TABS] = { L"Keybind", L"Tooltips", L"Timing", L"General", L"Stats", L"Macros" };
 struct KbSliderDef { int id; const Range* range; int Opts::* field; const wchar_t* title; const wchar_t* sub; bool seconds; };
 static const KbSliderDef KB_SLIDERS[4] = {
@@ -3114,8 +3261,7 @@ static bool g_kbFirstRun = false;
 static bool g_kbRound = false;
 static int g_kbTab = 0;
 static DWORD g_kbPending = 0;
-static bool g_kbCapturing = false;
-static int g_kbCapTarget = 0;
+static int g_kbCapTarget = CAP_MODE;
 static unsigned g_kbMask = 0;
 static Opts g_kbOpts;
 static bool KbSide() { return false; }
@@ -3139,7 +3285,7 @@ static int KbTabOf(int id) {
     if (id >= KB_SLD_R && id <= KB_TIMING_RESET) return 2;
     if (id == KB_HIDEKEY || (id >= KB_SW_STATUS && id <= KB_RESET)) return 3;
     if (id == KB_STATS_RESET) return 4;
-    if (id >= KB_MAC_0 && id <= KB_MKEY) return 5;
+    if (id >= KB_MAC_0 && id <= KB_PROFILE_DELETE) return 5;
     return -1;
 }
 static RECT KbTabRect(int i) {
@@ -3189,7 +3335,14 @@ static RECT KbMacChipRect(int i) {
     int y = 148 + (i / cols) * 46;
     return { KbPx(x), KbPx(y), KbPx(x + w), KbPx(y + 36) };
 }
-static RECT KbMSpdRect(int i) { return KbSpread(i, 3, 318, 32); }
+static int KbFxPanelLeft() { return KbContentR() - 250; }
+static RECT KbMSpdRect(int i) {
+    constexpr int widthGap = 8;
+    const int first = KbContentX() + 16;
+    const int width = (KbFxPanelLeft() - 12 - 16 - first - 2 * widthGap) / 3;
+    const int left = first + i * (width + widthGap);
+    return { KbPx(left), KbPx(318), KbPx(left + width), KbPx(350) };
+}
 static RECT KbSegRect(int i) { return KbSpread(i, 4, 148, 36); }
 static RECT KbIndRect(int i) { return KbSpread(i, 5, 306, 36); }
 static RECT KbSliderRow(int id) {
@@ -3224,7 +3377,19 @@ static RECT KbSwatchRect(int i) {
     int x = KbContentX() + 16 + i * 44;
     return { KbPx(x), KbPx(320), KbPx(x + 28), KbPx(348) };
 }
+constexpr int KB_MACRO_PANEL_TOP = 372, KB_MACRO_PANEL_BOTTOM = 451;
+constexpr int KB_MACRO_CONTROL_TOP = 398, KB_MACRO_CONTROL_BOTTOM = 426;
+static int KbMacroKeyPanelRight() { return KbContentX() + 224; }
+static int KbProfilePanelLeft() { return KbMacroKeyPanelRight() + 12; }
+static RECT KbProfileRect(int id) {
+    constexpr int width = 96, gap = 8;
+    const int actionLeft = KbContentR() - 16 - 3 * width - 2 * gap;
+    const int left = id == KB_PROFILE_PICK ? KbProfilePanelLeft() + 16 : actionLeft + (id - KB_PROFILE_CREATE) * (width + gap);
+    const int right = id == KB_PROFILE_PICK ? actionLeft - gap : left + width;
+    return { KbPx(left), KbPx(KB_MACRO_CONTROL_TOP), KbPx(right), KbPx(KB_MACRO_CONTROL_BOTTOM) };
+}
 static RECT KbRect(int id) {
+    if (id >= KB_PROFILE_PICK && id <= KB_PROFILE_DELETE) return KbProfileRect(id);
     switch (id) {
     case KB_MIN:          return { KbPx(KB_CLIENT_W - 72), KbPx(18), KbPx(KB_CLIENT_W - 54), KbPx(34) };
     case KB_CLOSE:        return { KbPx(KB_CLIENT_W - 46), KbPx(12), KbPx(KB_CLIENT_W - 16), KbPx(42) };
@@ -3245,7 +3410,9 @@ static RECT KbRect(int id) {
         return KbMacChipRect(id - KB_MAC_0);
     case KB_MSPD_0: case KB_MSPD_1: case KB_MSPD_2:
         return KbMSpdRect(id - KB_MSPD_0);
-    case KB_MKEY:         return { KbPx(KbContentR() - 168), KbPx(388), KbPx(KbContentR() - 16), KbPx(420) };
+    case KB_FXKEY:        return { KbPx(KbContentR() - 126), KbPx(318), KbPx(KbContentR() - 16), KbPx(350) };
+    case KB_MKEY:         return { KbPx(KbContentX() + 16), KbPx(KB_MACRO_CONTROL_TOP),
+                                   KbPx(KbContentX() + 130), KbPx(KB_MACRO_CONTROL_BOTTOM) };
     case KB_MODE_X: case KB_MODE_Z: case KB_MODE_C: case KB_MODE_V:
         return KbChipRect(id - KB_MODE_X + 1);
     case KB_STY_0: case KB_STY_1: case KB_STY_2: case KB_STY_3:
@@ -3272,10 +3439,16 @@ static bool KbVisible(int id) {
     int t = KbTabOf(id);
     return t < 0 || t == g_kbTab;
 }
+static bool KbProfileEnabled(int id) {
+    if (id == KB_PROFILE_PICK) return !g_macroConfigs.empty();
+    if (id == KB_PROFILE_CREATE) return g_macroConfigs.size() < MAX_MACRO_CONFIGS;
+    if (id == KB_PROFILE_SAVE || id == KB_PROFILE_DELETE) return g_kbOpts.macroConfig >= 0;
+    return true;
+}
 static int KbHit(int x, int y) {
     POINT pt = { x, y };
     for (int id = KB_MIN; id < KB_NELEM; id++) {
-        if (!KbVisible(id)) continue;
+        if (!KbVisible(id) || !KbProfileEnabled(id)) continue;
         RECT r = KbRect(id);
         if (PtInRect(&r, pt)) return id;
     }
@@ -3417,7 +3590,7 @@ static std::wstring KbAgo(DWORD ms) {
 static bool KbTabDirty(int tab) {
     switch (tab) {
     case 0: return g_kbPending != g_modeVk.load() || g_kbMask != g_modeMask.load() || g_kbOpts.hideKey != g_opts.hideKey;
-    case 5: return g_kbOpts.macros != g_opts.macros || g_kbOpts.macroSpeed != g_opts.macroSpeed || g_kbOpts.macroToggleKey != g_opts.macroToggleKey;
+    case 5: return g_kbOpts.macros != g_opts.macros || g_kbOpts.macroSpeed != g_opts.macroSpeed || g_kbOpts.macroToggleKey != g_opts.macroToggleKey || g_kbOpts.fxKey != g_opts.fxKey || g_kbOpts.macroConfig != g_opts.macroConfig;
     case 1: return g_kbOpts.tipStyle != g_opts.tipStyle || g_kbOpts.tipMs != g_opts.tipMs || g_kbOpts.indicator != g_opts.indicator;
     case 2: return g_kbOpts.rWindowMs != g_opts.rWindowMs || g_kbOpts.matchMs != g_opts.matchMs || g_kbOpts.cooldownMs != g_opts.cooldownMs;
     case 3: return g_kbOpts.statusTip != g_opts.statusTip || g_kbOpts.rememberPos != g_opts.rememberPos ||
@@ -3792,9 +3965,10 @@ static void KbPaint(HWND hwnd) {
 
     const int tab = g_kbTab;
     KbApplyPalette(g_kbOpts.accent);
-    const bool capMode = g_kbCapturing && g_kbCapTarget == 0;
-    const bool capHide = g_kbCapturing && g_kbCapTarget == 1;
-    const bool capMacro = g_kbCapturing && g_kbCapTarget == 2;
+    const bool capMode = g_kbCapturing && g_kbCapTarget == CAP_MODE;
+    const bool capHide = g_kbCapturing && g_kbCapTarget == CAP_HIDE;
+    const bool capMacro = g_kbCapturing && g_kbCapTarget == CAP_PAUSE;
+    const bool capFx = g_kbCapturing && g_kbCapTarget == CAP_FX;
     const COLORREF acc = AccBase(), accHi = AccHi();
 
     const std::wstring keyText = tab == 0 ? (capMode ? std::wstring(L"Press a key") : KeyName(g_kbPending)) : std::wstring();
@@ -4051,12 +4225,27 @@ static void KbPaint(HWND hwnd) {
             RECT cardA = KbCard(108, 272);
             KbFillRound(g, cardA, KB_RADIUS, KB_CARD);
             KbStrokeRound(g, cardA, KB_RADIUS, KB_LINE, 220);
-            RECT cardB = KbCard(284, 358);
+            RECT cardB = KbCard(284, 358), fxCard = cardB;
+            cardB.right = KbPx(KbFxPanelLeft() - 12);
+            fxCard.left = KbPx(KbFxPanelLeft());
             KbFillRound(g, cardB, KB_RADIUS, KB_CARD);
             KbStrokeRound(g, cardB, KB_RADIUS, KB_LINE, 220);
-            RECT cardC = KbCard(372, 434);
+            KbFillRound(g, fxCard, KB_RADIUS, KB_CARD);
+            KbStrokeRound(g, fxCard, KB_RADIUS, KB_LINE, 220);
+            RECT cardC = KbCard(KB_MACRO_PANEL_TOP, KB_MACRO_PANEL_BOTTOM);
+            RECT profileCard = cardC;
+            cardC.right = KbPx(KbMacroKeyPanelRight());
+            profileCard.left = KbPx(KbProfilePanelLeft());
             KbFillRound(g, cardC, KB_RADIUS, KB_CARD);
             KbStrokeRound(g, cardC, KB_RADIUS, KB_LINE, 220);
+            KbFillRound(g, profileCard, KB_RADIUS, KB_CARD);
+            KbStrokeRound(g, profileCard, KB_RADIUS, KB_LINE, 220);
+            for (int id = KB_PROFILE_PICK; id <= KB_PROFILE_DELETE; ++id) {
+                const RECT button = KbRect(id);
+                const float hot = KbProfileEnabled(id) ? g_kbHot[id] : 0.0f;
+                KbFillRound(g, button, (float)KbPx(7), KbMix(KB_CHIP, KB_CARD_HI, hot));
+                KbStrokeRound(g, button, (float)KbPx(7), KbMix(KB_LINE, KB_TEXT_DIM, hot * 0.55f));
+            }
             for (int i = 0; i < MACRO_COUNT; i++) {
                 RECT c = KbMacChipRect(i);
                 float on = ((g_kbOpts.macros >> i) & 1u), hot = g_kbHot[KB_MAC_0 + i];
@@ -4066,15 +4255,17 @@ static void KbPaint(HWND hwnd) {
                 KbStrokeRound(g, c, KB_RADIUS, edge, (BYTE)(170 + 85 * on));
             }
             KbSegmentedShapes(g, MACRO_SPEED_COUNT, KbMSpdRect, g_kbOpts.macroSpeed, KB_MSPD_0, acc, accHi);
-            RECT mb = KbRect(KB_MKEY);
-            float mt = g_kbHot[KB_MKEY];
-            bool mdown = g_kbHover == KB_MKEY && g_kbDown == KB_MKEY;
-            if (capMacro) {
-                KbFillRound(g, mb, (float)KbPx(8), KbMix(KB_CHIP, acc, 0.22f));
-                KbStrokeRound(g, mb, (float)KbPx(8), acc);
-            } else {
-                KbFillRound(g, mb, (float)KbPx(8), RGB(255, 255, 255), (BYTE)(mdown ? 4 : 7 + 15 * mt));
-                KbStrokeRound(g, mb, (float)KbPx(8), KbMix(KB_LINE, KB_TEXT_DIM, 0.7f * mt));
+            for (int id : {KB_MKEY, KB_FXKEY}) {
+                const RECT button = KbRect(id);
+                const float hover = g_kbHot[id];
+                const bool down = g_kbHover == id && g_kbDown == id;
+                if (id == KB_MKEY ? capMacro : capFx) {
+                    KbFillRound(g, button, (float)KbPx(8), KbMix(KB_CHIP, acc, 0.22f));
+                    KbStrokeRound(g, button, (float)KbPx(8), acc);
+                } else {
+                    KbFillRound(g, button, (float)KbPx(8), RGB(255, 255, 255), (BYTE)(down ? 4 : 7 + 15 * hover));
+                    KbStrokeRound(g, button, (float)KbPx(8), KbMix(KB_LINE, KB_TEXT_DIM, 0.7f * hover));
+                }
             }
         }
 
@@ -4219,17 +4410,42 @@ static void KbPaint(HWND hwnd) {
             COLORREF c = KbMix(KbMix(KB_TEXT_FAINT, KB_TEXT_DIM, g_kbHot[KB_MSPD_0 + i]), AccOn(), closeness);
             KbText(dc, SPEED_NAME[i], KbMSpdRect(i), g_kbFontChip, c, DT_CENTER);
         }
-        KbText(dc, L"Pause / resume key", { KbPx(KbContentX() + 16), KbPx(384), KbPx(KbContentR() - 184), KbPx(406) }, g_kbFontBtn, KB_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        const int fxLeft = KbPx(KbFxPanelLeft() + 16), fxRight = KbPx(KbContentR() - 16);
+        KbText(dc, L"FX Control", { fxLeft, KbPx(294), fxRight, KbPx(313) }, g_kbFontBtn, KB_TEXT, DT_LEFT);
+        KbText(dc, L"F \u2192 15 ms \u2192 X", { fxLeft, KbPx(318), KbRect(KB_FXKEY).left - KbPx(4), KbPx(350) },
+            g_kbFontSmall, KB_TEXT_DIM, DT_LEFT);
+        KbText(dc, capFx ? std::wstring(L"Press a key") : (g_kbOpts.fxKey ? KeyName(g_kbOpts.fxKey) : L"Bind key"),
+            KbRect(KB_FXKEY), g_kbFontBtn, capFx ? accHi : KbMix(KB_TEXT_DIM, KB_TEXT, g_kbHot[KB_FXKEY]), DT_CENTER);
+        const int chosen = g_kbOpts.macroConfig;
+        const RECT caption = { KbPx(KbProfilePanelLeft() + 16), KbPx(377), KbPx(KbContentR() - 16), KbPx(395) };
+        KbText(dc, L"BUILD CONFIG", caption, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
+        KbText(dc, L"Choose a config, then click Save to apply",
+            { caption.left, KbPx(428), caption.right, KbPx(447) }, g_kbFontTiny, KB_TEXT_DIM, DT_LEFT);
+        RECT selector = KbRect(KB_PROFILE_PICK);
+        selector.left += KbPx(10);
+        selector.right -= KbPx(23);
+        KbText(dc, chosen < 0 ? L"Custom settings" : g_macroConfigs[chosen].name, selector, g_kbFontBtn,
+            KbProfileEnabled(KB_PROFILE_PICK) ? KB_TEXT : KB_TEXT_DIM, DT_LEFT);
+        RECT arrow = KbRect(KB_PROFILE_PICK);
+        arrow.left = arrow.right - KbPx(24);
+        KbText(dc, L"\u2304", arrow, g_kbFontBtn, KB_TEXT_DIM, DT_CENTER);
+        static const wchar_t* labels[] = { L"Create config", L"Save config", L"Delete config" };
+        for (int id = KB_PROFILE_CREATE; id <= KB_PROFILE_DELETE; ++id)
+            KbText(dc, labels[id - KB_PROFILE_CREATE], KbRect(id), g_kbFontBtn,
+                KbProfileEnabled(id) ? KB_TEXT : KB_TEXT_FAINT, DT_CENTER);
+        const int pauseLeft = KbPx(KbContentX() + 16), pauseRight = KbPx(KbMacroKeyPanelRight() - 16);
+        KbText(dc, L"PAUSE / RESUME KEY", { pauseLeft, caption.top, pauseRight, caption.bottom },
+            g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
         KbText(dc, capMacro ? std::wstring(L"Press a key")
                             : (g_kbOpts.macroToggleKey ? KeyName(g_kbOpts.macroToggleKey) : std::wstring(L"None")),
             KbRect(KB_MKEY), g_kbFontBtn,
             capMacro ? accHi : KbMix(KB_TEXT_DIM, KB_TEXT, g_kbHot[KB_MKEY]), DT_CENTER);
-        if (g_kbMsgKind == KB_MSG_ERROR)
-            KbText(dc, g_kbMsg, { KbPx(KbContentX() + 16), KbPx(406), KbPx(KbContentR() - 184), KbPx(424) }, g_kbFontTiny, KB_ERROR, DT_LEFT);
-        else
-            KbText(dc, g_macrosPaused ? std::wstring(L"Macros are paused right now.")
-                       : (g_opts.macros ? std::wstring(L"On in any window. M1 only works in Roblox.") : std::wstring(L"No macro keys are saved yet.")),
-                { KbPx(KbContentX() + 16), KbPx(406), KbPx(KbContentR() - 184), KbPx(424) }, g_kbFontTiny, g_macrosPaused ? KB_WARN : KB_TEXT_FAINT, DT_LEFT);
+        if (g_kbMsgKind != KB_MSG_NOTE)
+            KbText(dc, g_kbMsg, { pauseLeft, KbPx(454), caption.right, KbPx(475) },
+                g_kbFontTiny, g_kbMsgKind == KB_MSG_ERROR ? KB_ERROR : accHi, DT_LEFT);
+        if (g_macrosPaused || g_opts.macros == 0)
+            KbText(dc, g_macrosPaused ? L"Macros are paused" : L"No macro keys are saved yet",
+                { pauseLeft, KbPx(428), pauseRight, KbPx(447) }, g_kbFontTiny, g_macrosPaused ? KB_WARN : KB_TEXT_FAINT, DT_LEFT);
     }
 
     if (anyDirty)
@@ -4263,8 +4479,8 @@ static void KbPaint(HWND hwnd) {
 
 static void KbRefreshMsg() {
     if (g_kbCapturing) {
-        g_kbMsg = g_kbCapTarget >= 1 ? L"Press a key. Backspace clears it, Esc cancels."
-                                     : L"Press the key you want to use.";
+        g_kbMsg = g_kbCapTarget == CAP_MODE ? L"Press a key or side mouse button. Esc cancels."
+            : L"Press a key or side mouse button. Backspace clears it, Esc cancels.";
         g_kbMsgKind = KB_MSG_NEW;
         return;
     }
@@ -4282,6 +4498,115 @@ static void KbRepaint(HWND hwnd) {
     g_kbPaint.frameOk = false;
     if (!IsIconic(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
 }
+static int KbConfirmProfileAction(HWND hwnd, const wchar_t* message, const wchar_t* title, UINT flags) {
+    g_profilePromptOpen.store(true);
+    const int response = MessageBoxW(hwnd, message, title, flags);
+    g_profilePromptOpen.store(false);
+    return response;
+}
+
+static INT_PTR CALLBACK MacroProfileNameProc(HWND dialog, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_INITDIALOG) {
+        SetWindowLongPtrW(dialog, DWLP_USER, lp);
+        SendDlgItemMessageW(dialog, IDC_MACRO_PROFILE_NAME, EM_SETLIMITTEXT, MAX_MACRO_CONFIG_NAME, 0);
+        return TRUE;
+    }
+    if (msg != WM_COMMAND) return FALSE;
+    if (LOWORD(wp) == IDCANCEL) { EndDialog(dialog, IDCANCEL); return TRUE; }
+    if (LOWORD(wp) != IDOK) return FALSE;
+    wchar_t buffer[MAX_MACRO_CONFIG_NAME + 1]{};
+    GetDlgItemTextW(dialog, IDC_MACRO_PROFILE_NAME, buffer, _countof(buffer));
+    auto name = TrimW(buffer);
+    if (!IsMacroConfigName(name) || FindMacroConfig(g_macroConfigs, name) >= 0) {
+        SetDlgItemTextW(dialog, IDC_MACRO_PROFILE_ERROR,
+            name.empty() ? L"Enter a name for this config." : L"Choose a valid name that is not already in use.");
+        SetFocus(GetDlgItem(dialog, IDC_MACRO_PROFILE_NAME));
+        return TRUE;
+    }
+    *reinterpret_cast<std::wstring*>(GetWindowLongPtrW(dialog, DWLP_USER)) = std::move(name);
+    EndDialog(dialog, IDOK);
+    return TRUE;
+}
+
+static bool KbWriteMacroProfiles(HWND hwnd, std::vector<MacroConfig> configs, int active) {
+    Opts saved = g_opts;
+    saved.macroConfig = active;
+    if (!WriteSettings(g_modeVk.load(), g_modeMask.load(), saved, configs)) {
+        g_kbMsg = L"Could not save your configs. Try again.";
+        g_kbMsgKind = KB_MSG_ERROR;
+        KbRepaint(hwnd);
+        return false;
+    }
+    g_opts.macroConfig = active;
+    g_macroConfigs.swap(configs);
+    return true;
+}
+
+static void KbPickMacroConfig(HWND hwnd) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    const int current = g_kbOpts.macroConfig;
+    AppendMenuW(menu, MF_STRING | (current < 0 ? MF_CHECKED : 0), 1, L"Current settings");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    for (int i = 0; i < (int)g_macroConfigs.size(); ++i) {
+        std::wstring label;
+        for (wchar_t c : g_macroConfigs[i].name) { if (c == L'&') label += c; label += c; }
+        AppendMenuW(menu, MF_STRING | (i == current ? MF_CHECKED : 0), i + 2, label.c_str());
+    }
+    POINT anchor{ KbRect(KB_PROFILE_PICK).left, KbRect(KB_PROFILE_PICK).bottom };
+    ClientToScreen(hwnd, &anchor);
+    g_profilePromptOpen.store(true);
+    const int choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, anchor.x, anchor.y, 0, hwnd, nullptr);
+    g_profilePromptOpen.store(false);
+    DestroyMenu(menu);
+    if (!choice) return;
+    const int index = choice - 2;
+    if (index == current) return;
+    const unsigned existingMacros = current < 0 ? g_opts.macros : g_macroConfigs[current].macros;
+    const int existingSpeed = current < 0 ? g_opts.macroSpeed : g_macroConfigs[current].speed;
+    if ((g_kbOpts.macros != existingMacros || g_kbOpts.macroSpeed != existingSpeed) &&
+        KbConfirmProfileAction(hwnd, L"Switch configs and discard your unsaved macro edits?", L"Switch config",
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES) return;
+    g_kbOpts.macroConfig = index;
+    g_kbOpts.macros = index < 0 ? g_opts.macros : g_macroConfigs[index].macros;
+    g_kbOpts.macroSpeed = index < 0 ? g_opts.macroSpeed : g_macroConfigs[index].speed;
+    KbRefreshMsg();
+    KbRepaint(hwnd);
+}
+
+static void KbEditMacroConfig(HWND hwnd, int button) {
+    auto configs = g_macroConfigs;
+    const int chosen = g_kbOpts.macroConfig;
+    int active = g_opts.macroConfig;
+    int next = chosen;
+    if (button == KB_PROFILE_CREATE) {
+        std::wstring name;
+        g_profilePromptOpen.store(true);
+        const INT_PTR result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_MACRO_PROFILE_NAME),
+            hwnd, MacroProfileNameProc, reinterpret_cast<LPARAM>(&name));
+        g_profilePromptOpen.store(false);
+        if (result != IDOK) return;
+        next = (int)configs.size();
+        configs.push_back({ std::move(name), g_kbOpts.macros, g_kbOpts.macroSpeed });
+    } else if (button == KB_PROFILE_SAVE) {
+        configs[chosen].macros = g_kbOpts.macros;
+        configs[chosen].speed = g_kbOpts.macroSpeed;
+        if (active == chosen && (g_opts.macros != g_kbOpts.macros || g_opts.macroSpeed != g_kbOpts.macroSpeed)) active = -1;
+    } else {
+        const std::wstring message = L"Delete the config \"" + configs[chosen].name + L"\"?";
+        if (KbConfirmProfileAction(hwnd, message.c_str(), L"Delete config", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES) return;
+        configs.erase(configs.begin() + chosen);
+        if (active == chosen) active = -1;
+        else if (active > chosen) --active;
+        next = -1;
+    }
+    if (!KbWriteMacroProfiles(hwnd, std::move(configs), active)) return;
+    g_kbOpts.macroConfig = next;
+    g_kbMsg = button == KB_PROFILE_DELETE ? L"Config deleted." : L"Config saved. Click Save to apply it.";
+    g_kbMsgKind = KB_MSG_NEW;
+    KbRepaint(hwnd);
+}
+
 static void KbUpdateStatsTimer(HWND hwnd) {
     if (g_kbTab == 4 && !IsIconic(hwnd)) SetTimer(hwnd, KB_TIMER_SLOW, 1000, nullptr);
     else KillTimer(hwnd, KB_TIMER_SLOW);
@@ -4295,9 +4620,10 @@ static void KbSetTab(HWND hwnd, int tab) {
     KbUpdateStatsTimer(hwnd);
     KbRepaint(hwnd);
 }
-static void KbToggleCaptureMacro(HWND hwnd) {
-    if (g_kbCapturing && g_kbCapTarget == 2) g_kbCapturing = false;
-    else { g_kbCapturing = true; g_kbCapTarget = 2; }
+static void KbToggleCapture(HWND hwnd, int target) {
+    const bool capture = !g_kbCapturing || g_kbCapTarget != target;
+    g_kbCapTarget = target;
+    g_kbCapturing = capture;
     KbRefreshMsg();
     KbRepaint(hwnd);
 }
@@ -4315,18 +4641,6 @@ static void KbToggleMacro(HWND hwnd, int i) {
 }
 static void KbSetMacroSpeed(HWND hwnd, int i) {
     g_kbOpts.macroSpeed = i;
-    KbRefreshMsg();
-    KbRepaint(hwnd);
-}
-static void KbToggleCaptureHide(HWND hwnd) {
-    if (g_kbCapturing && g_kbCapTarget == 1) g_kbCapturing = false;
-    else { g_kbCapturing = true; g_kbCapTarget = 1; }
-    KbRefreshMsg();
-    KbRepaint(hwnd);
-}
-static void KbToggleCapture(HWND hwnd) {
-    if (!g_kbCapturing) g_kbCapTarget = 0;
-    g_kbCapturing = !g_kbCapturing;
     KbRefreshMsg();
     KbRepaint(hwnd);
 }
@@ -4459,45 +4773,34 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         }
         break;
     case WM_APP_KEY_CAPTURED: {
-        if (!g_kbCapturing || g_kbTab != (g_kbCapTarget == 2 ? 5 : g_kbCapTarget == 1 ? 3 : 0)) return 0;
-        DWORD vk = (DWORD)wp;
+        const int tab = g_kbCapTarget == CAP_MODE ? 0 : g_kbCapTarget == CAP_HIDE ? 3 : 5;
+        if (!g_kbCapturing || g_kbTab != tab) return 0;
+        const DWORD vk = (DWORD)wp;
+        const DWORD hide = (DWORD)g_kbOpts.hideKey, pause = g_kbOpts.macroToggleKey, fx = g_kbOpts.fxKey;
+        bool allowed = false;
+        switch (g_kbCapTarget) {
+        case CAP_MODE:  allowed = IsAllowedModeKey(vk) && vk != hide && vk != pause && vk != fx; break;
+        case CAP_HIDE:  allowed = IsAllowedModeKey(vk) && vk != g_kbPending && vk != pause && vk != fx; break;
+        case CAP_PAUSE: allowed = IsAllowedMacroShortcut(vk, g_kbPending, hide) && vk != fx; break;
+        case CAP_FX:    allowed = IsAllowedMacroShortcut(vk, g_kbPending, hide) && vk != pause; break;
+        }
+        const bool clear = vk == VK_BACK && g_kbCapTarget != CAP_MODE;
         if (vk == VK_ESCAPE) {
             g_kbCapturing = false;
             KbRefreshMsg();
-        } else if (g_kbCapTarget == 2) {
-            if (vk == VK_BACK) {
-                g_kbOpts.macroToggleKey = 0;
-                g_kbCapturing = false;
-                KbRefreshMsg();
-            } else if (!IsAllowedMacroToggleKey(vk, g_kbPending, (DWORD)g_kbOpts.hideKey)) {
-                g_kbMsg = KeyName(vk) + L" can't be used, pick another.";
-                g_kbMsgKind = KB_MSG_ERROR;
-            } else {
-                g_kbOpts.macroToggleKey = vk;
-                g_kbCapturing = false;
-                KbRefreshMsg();
+        } else if (clear || allowed) {
+            const DWORD binding = clear ? 0 : vk;
+            switch (g_kbCapTarget) {
+            case CAP_MODE:  g_kbPending = binding; break;
+            case CAP_HIDE:  g_kbOpts.hideKey = (int)binding; break;
+            case CAP_PAUSE: g_kbOpts.macroToggleKey = binding; break;
+            case CAP_FX:    g_kbOpts.fxKey = binding; break;
             }
-        } else if (g_kbCapTarget == 1) {
-            if (vk == VK_BACK) {
-                g_kbOpts.hideKey = 0;
-                g_kbCapturing = false;
-                KbRefreshMsg();
-            } else if (!IsAllowedModeKey(vk) || vk == g_kbPending || vk == g_kbOpts.macroToggleKey) {
-                g_kbMsg = KeyName(vk) + L" can't be used, pick another.";
-                g_kbMsgKind = KB_MSG_ERROR;
-            } else {
-                g_kbOpts.hideKey = (int)vk;
-                g_kbCapturing = false;
-                KbRefreshMsg();
-            }
-        } else if (!IsAllowedModeKey(vk)) {
-            g_kbMsg = vk == SORU_VK ? std::wstring(L"R is your Soru key, pick another.")
-                                    : KeyName(vk) + L" can't be used, pick another.";
-            g_kbMsgKind = KB_MSG_ERROR;
-        } else {
-            g_kbPending = vk;
             g_kbCapturing = false;
             KbRefreshMsg();
+        } else {
+            g_kbMsg = KeyName(vk) + L" can't be used here. Choose an unused key.";
+            g_kbMsgKind = KB_MSG_ERROR;
         }
         KbRepaint(hwnd);
         return 0;
@@ -4572,15 +4875,21 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             else if (pressed >= KB_ACC_0 && pressed <= KB_ACC_6) KbSetAccent(hwnd, pressed - KB_ACC_0);
             else if (pressed == KB_TIMING_RESET) KbResetTiming(hwnd);
             else if (pressed == KB_RESET) KbReset(hwnd);
-            else if (pressed == KB_CHANGE) KbToggleCapture(hwnd);
-            else if (pressed == KB_HIDEKEY) KbToggleCaptureHide(hwnd);
+            else if (pressed == KB_CHANGE) KbToggleCapture(hwnd, CAP_MODE);
+            else if (pressed == KB_HIDEKEY) KbToggleCapture(hwnd, CAP_HIDE);
             else if (pressed >= KB_MAC_0 && pressed <= KB_MAC_7) KbToggleMacro(hwnd, pressed - KB_MAC_0);
             else if (pressed >= KB_MSPD_0 && pressed <= KB_MSPD_2) KbSetMacroSpeed(hwnd, pressed - KB_MSPD_0);
-            else if (pressed == KB_MKEY) KbToggleCaptureMacro(hwnd);
+            else if (pressed == KB_MKEY) KbToggleCapture(hwnd, CAP_PAUSE);
+            else if (pressed == KB_FXKEY) KbToggleCapture(hwnd, CAP_FX);
+            else if (pressed == KB_PROFILE_PICK) KbPickMacroConfig(hwnd);
+            else if (pressed >= KB_PROFILE_CREATE && pressed <= KB_PROFILE_DELETE) KbEditMacroConfig(hwnd, pressed);
             else if (pressed == KB_STATS_RESET) { ResetStats(); KbRepaint(hwnd); }
             else if (pressed == KB_MIN) ShowWindow(hwnd, SW_MINIMIZE);
             else {
                 if (pressed == KB_SAVE) {
+                    const int index = g_kbOpts.macroConfig;
+                    if (index >= 0 && (g_kbOpts.macros != g_macroConfigs[index].macros ||
+                        g_kbOpts.macroSpeed != g_macroConfigs[index].speed)) g_kbOpts.macroConfig = -1;
                     ApplySettings(g_kbPending, g_kbMask, g_kbOpts);
                     if (g_opts.statusTip) ShowTip(L"Mode key: " + KeyName(g_kbPending) + L"\n" + CycleText(), STATUS_TIP_MS);
                 }
@@ -4959,8 +5268,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_APP_TOGGLE_MACROS:
         g_macrosPaused = !g_macrosPaused;
-        HookRequest(WM_HOOK_STOP);
-        HookRequest(WM_HOOK_SYNC);
+        RequestMacroStop();
         ShowTip(g_macrosPaused ? L"MetaSoru\nMacros paused" : L"MetaSoru\nMacros on", STATUS_TIP_MS);
         if (g_kbHwnd) PostMessageW(g_kbHwnd, WM_APP_REFRESH, 0, 0);
         return 0;
@@ -5078,7 +5386,7 @@ static void MacroBegin(int index, HWND window) {
         g_macroSwallow[index].store(0);
         return;
     }
-    ScheduleMacroTick(state.nextEdge);
+    ScheduleNextMacroTick();
 }
 static void MacroEnd(int index) {
     if (index < 0 || index >= MACRO_COUNT) return;
@@ -5110,6 +5418,7 @@ static DWORD WINAPI MacroThreadProc(LPVOID) {
             if (msg.message == WM_MACRO_DOWN) MacroBegin((int)msg.wParam, (HWND)msg.lParam);
             else if (msg.message == WM_MACRO_UP) MacroEnd((int)msg.wParam);
             else if (msg.message == WM_MACRO_HALT) MacroHaltVk((DWORD)msg.wParam);
+            else if (msg.message == WM_MACRO_FX) StartFx((DWORD)msg.wParam, (HWND)msg.lParam);
             else if (msg.message == WM_HOOK_STOP) StopMacroRepeats();
             else {
                 TranslateMessage(&msg);
@@ -5134,14 +5443,11 @@ static DWORD WINAPI HookThreadProc(LPVOID) {
     g_macroAsync.store(g_macroThreadId != 0);
     HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHook, g_hookInst, 0);
     PostMessageW(g_mainHwnd, WM_APP_HOOK_READY, hook != nullptr, 0);
-    SyncMouseHook();
+    g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHook, g_hookInst, 0);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (msg.message == WM_HOOK_SYNC) SyncMouseHook();
-        else {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
     g_macroAsync.store(false);
     if (g_macroThreadId) PostThreadMessageW(g_macroThreadId, WM_QUIT, 0, 0);
@@ -5156,11 +5462,14 @@ static DWORD WINAPI HookThreadProc(LPVOID) {
     return 0;
 }
 
+#include "license_client.h"
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     if (cmdLine && wcsstr(cmdLine, L"--macro-self-test")) ExitProcess((UINT)RunMacroSelfTest());
     g_startupUpdated = cmdLine && wcsstr(cmdLine, L"--updated") != nullptr;
     SetProcessDPIAware();
     ReplaceOldInstance();
+    if (!license::Require(hInst)) return 0;
 
     if constexpr (VERBOSE) {
         AllocConsole();
