@@ -1,0 +1,26 @@
+#include <winver.h>
+1 ICON "yeatryu.ico"
+201 RCDATA "art_flakes.png"
+202 RCDATA "art_frost.png"
+203 RCDATA "art_garland.png"
+204 RCDATA "art_lodge.png"
+205 RCDATA "art_violet.jpg"
+1 VERSIONINFO
+FILEVERSION 1,3,0,0
+PRODUCTVERSION 1,3,0,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "MetaSoru"
+      VALUE "ProductName", "MetaSoru"
+      VALUE "InternalName", "MetaSoru"
+      VALUE "OriginalFilename", "MetaSoru.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

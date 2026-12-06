@@ -1,0 +1,5 @@
+*.obj
+*.res
+*.exe
+UiSmoke.exe.manifest
+duyanh_offsets_cache.json
