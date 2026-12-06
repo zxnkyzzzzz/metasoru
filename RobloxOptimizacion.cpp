@@ -94,7 +94,7 @@ constexpr DWORD SORU_MATCH_WINDOW_MS = 500;
 constexpr DWORD R_WINDOW_MS = 800;
 constexpr DWORD TRIGGER_COOLDOWN_MS = 400;
 constexpr DWORD HISTORY_MS = 2000;
-constexpr int POLL_IDLE_MS = 16;
+constexpr int POLL_IDLE_MS = 48;
 constexpr int POLL_ARMED_MS = 4;
 constexpr DWORD STALE_REATTACH_MS = 3000;
 constexpr DWORD PENDING_TIMEOUT_MS = 250;
@@ -112,7 +112,7 @@ constexpr uint64_t ATTR_ENTRY_STRIDE = 0x58;
 constexpr uintptr_t ATTR_ENTRY_VALUE = 0x18;
 constexpr uint64_t ATTR_MAX_COMPONENTS = 512;
 constexpr DWORD ATTR_CALIBRATE_EVERY_MS = 2000;
-constexpr DWORD ATTR_RECHECK_MS = 250;
+constexpr DWORD ATTR_RECHECK_MS = 1000;
 constexpr DWORD ATTR_AFTER_FIRE_MS = 300;
 constexpr const char* ATTR_SORU_TICK = "LastSoruTick";
 constexpr const char* ATTR_SORU_POSITION = "LastSoruPosition";
@@ -242,6 +242,8 @@ constexpr UINT WM_APP_UPDATE_READY = WM_APP + 8;
 constexpr UINT WM_APP_TOGGLE_TASKBAR = WM_APP + 9;
 constexpr UINT WM_APP_OPEN_SETTINGS = WM_APP + 10;
 constexpr UINT WM_APP_TOGGLE_MACROS = WM_APP + 11;
+constexpr UINT WM_APP_CHECK_UPDATE = WM_APP + 12;
+constexpr UINT WM_APP_HOOK_READY = WM_APP + 13;
 static HWND g_mainHwnd = nullptr;
 static HWND g_kbHwnd = nullptr;
 static std::atomic<bool> g_kbIsFg{ false };
@@ -886,7 +888,7 @@ static bool HttpGetTextBounded(const std::wstring& host, const std::wstring& pat
     return result.first;
 }
 
-constexpr const wchar_t* APP_VERSION = L"1.0.0";
+constexpr const wchar_t* APP_VERSION = L"1.0.1";
 constexpr const wchar_t* UPDATE_API_HOST = L"api.github.com";
 constexpr const wchar_t* UPDATE_API_PATH = L"/repos/zxnkyzzzzz/metasoru/releases/latest";
 constexpr const char* UPDATE_URL_PREFIX = "https://github.com/zxnkyzzzzz/metasoru/releases/download/";
@@ -1106,7 +1108,7 @@ static void RunUpdateCheck(bool manual) {
     if (g_mainHwnd) PostMessageW(g_mainHwnd, WM_APP_UPDATE_READY, 0, 0);
 }
 static void StartUpdateCheck(bool manual) {
-    (void)manual; PostUpdateTip(L"Updates are disabled in this build");
+    std::thread([manual]() { RunUpdateCheck(manual); }).detach();
 }
 static void UpdateLoop() {
     std::this_thread::sleep_for(std::chrono::seconds(8));
@@ -1374,7 +1376,7 @@ static bool ParseSettings(const std::string& body, DWORD& vk, unsigned& mask, ch
     o = Opts();
     o.statusTip = ParseFlag(body, "StatusTip=", o.statusTip);
     o.rememberPos = ParseFlag(body, "RememberPos=", o.rememberPos);
-    o.autoUpdate = ParseFlag(body, "AutoUpdate=", o.autoUpdate);
+    o.autoUpdate = true;
     o.useAttr = ParseFlag(body, "UseAttr=", o.useAttr);
     long v = 0;
     if (ParseInt(body, "TipStyle=", v) && v >= 0 && v < TIP_STYLES) o.tipStyle = (int)v;
@@ -2467,6 +2469,7 @@ static void IndTick() {
     float before = g_indAlpha;
     if (target > g_indAlpha) g_indAlpha = std::min(target, g_indAlpha + 0.1f);
     else g_indAlpha = std::max(target, g_indAlpha - 0.07f);
+    if (fabsf(g_indAlpha - target) < 0.02f) g_indAlpha = target;
     if (g_indAlpha > 0.0f) {
         int ox = g_indX, oy = g_indY;
         IndPlace();
@@ -2476,7 +2479,7 @@ static void IndTick() {
         ShowWindow(g_indHwnd, SW_HIDE);
     }
     bool moving = g_indAlpha != target;
-    SetTimer(g_indHwnd, TIMER_IND, moving ? 48 : 500, nullptr);
+    SetTimer(g_indHwnd, TIMER_IND, moving ? 48 : 1000, nullptr);
 }
 static LRESULT CALLBACK IndWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_TIMER && wp == TIMER_IND) { IndTick(); return 0; }
@@ -2573,6 +2576,14 @@ struct HeldMacro {
 };
 static HeldMacro g_heldMacros[MACRO_COUNT];
 static HANDLE g_macroTimer = nullptr;
+static DWORD g_macroThreadId = 0;
+static HANDLE g_macroThread = nullptr;
+static HANDLE g_macroReady = nullptr;
+static std::atomic<bool> g_macroAsync{ false };
+static std::atomic<uint8_t> g_macroSwallow[MACRO_COUNT]{};
+constexpr UINT WM_MACRO_DOWN = WM_APP + 40;
+constexpr UINT WM_MACRO_UP = WM_APP + 41;
+constexpr UINT WM_MACRO_HALT = WM_APP + 42;
 static HHOOK g_mouseHook = nullptr;
 static HINSTANCE g_hookInst = nullptr;
 static bool g_macrosPaused = false;
@@ -2682,7 +2693,10 @@ static void StopMacro(HeldMacro& state, DWORD vk) {
 }
 static void StopMacroRepeats() {
     if (g_macroTimer) CancelWaitableTimer(g_macroTimer);
-    for (int i = 0; i < MACRO_COUNT; ++i) StopMacro(g_heldMacros[i], MACRO_KEYS[i].vk);
+    for (int i = 0; i < MACRO_COUNT; ++i) {
+        StopMacro(g_heldMacros[i], MACRO_KEYS[i].vk);
+        g_macroSwallow[i].store(0);
+    }
 }
 static bool SendMacroStep(HeldMacro& state, DWORD vk) {
     const int taps = g_opts.macroSpeed == MACRO_SUPER_FAST ? MACRO_BURST_TAPS : 1;
@@ -2703,9 +2717,35 @@ static bool SendMacroStep(HeldMacro& state, DWORD vk) {
     state.nextEdge = MacroClock::now() + MacroGap();
     return true;
 }
+// The hook only decides whether to swallow. Sending the tap happens on the macro
+// thread, because SendInput inside a low-level hook stalls every key on the machine.
+static bool TrackMacroAsync(DWORD vk, bool down, const POINT* pointer) {
+    int index = -1;
+    for (int i = 0; i < MACRO_COUNT; ++i)
+        if (MACRO_KEYS[i].vk == vk) { index = i; break; }
+    if (index < 0 || !g_macroThreadId) return false;
+    if (!down) {
+        if (!g_macroSwallow[index].exchange(0)) return false;
+        PostThreadMessageW(g_macroThreadId, WM_MACRO_UP, (WPARAM)index, 0);
+        return true;
+    }
+    if (g_macroSwallow[index].load()) return true;
+    if (!MacroEnabled(index) || MacroModifiersDown()) return false;
+    const HWND foreground = MacroForeground();
+    if (!MacroTargetOk(vk, foreground)) return false;
+    if (pointer && GetAncestor(WindowFromPoint(*pointer), GA_ROOT) != foreground) return false;
+    g_macroSwallow[index].store(1);
+    if (!PostThreadMessageW(g_macroThreadId, WM_MACRO_DOWN, (WPARAM)index, (LPARAM)foreground)) {
+        g_macroSwallow[index].store(0);
+        return false;
+    }
+    return true;
+}
 // Returns true when the hook must swallow this physical event.
 // Only the macro key itself is swallowed, and only while that macro is running.
 static bool TrackMacro(DWORD vk, bool down, const POINT* pointer = nullptr) {
+    if (g_macroAsync.load(std::memory_order_relaxed))
+        return TrackMacroAsync(vk, down, pointer);
     for (int i = 0; i < MACRO_COUNT; ++i) {
         if (MACRO_KEYS[i].vk != vk) continue;
         HeldMacro& state = g_heldMacros[i];
@@ -2742,6 +2782,10 @@ static void TickMacros() {
         HeldMacro& state = g_heldMacros[i];
         if (!state.window) continue;
         const DWORD vk = MACRO_KEYS[i].vk;
+        if (g_macroAsync.load(std::memory_order_relaxed) && !g_macroSwallow[i].load()) {
+            StopMacro(state, vk);
+            continue;
+        }
         if (state.window != foreground || modifiers || !MacroEnabled(i) || !MacroTargetOk(vk, foreground)) {
             StopMacro(state, vk);
             continue;
@@ -2950,16 +2994,27 @@ static void ForceCapsLockOff() {
     SendInput(2, in, sizeof(INPUT));
 }
 
-static void SyncMouseHook();
+static std::atomic<DWORD> g_hookThreadId{ 0 };
+constexpr UINT WM_HOOK_SYNC = WM_APP + 30;
+constexpr UINT WM_HOOK_STOP = WM_APP + 31;
+
+static void HookRequest(UINT msg) {
+    if (msg == WM_HOOK_STOP) {
+        if (g_macroThreadId) PostThreadMessageW(g_macroThreadId, WM_HOOK_STOP, 0, 0);
+        return;
+    }
+    if (const DWORD id = g_hookThreadId.load()) PostThreadMessageW(id, msg, 0, 0);
+}
 static void ApplySettings(DWORD vk, unsigned mask, const Opts& opts) {
     g_modeVk.store(vk);
     g_modeMask.store(mask);
     bool useAttr = g_opts.useAttr;
     g_opts = opts;
     g_opts.useAttr = useAttr;
+    g_opts.autoUpdate = true;
     g_hideVk.store((DWORD)g_opts.hideKey);
     SyncTiming(g_opts);
-    StopMacroRepeats();
+    HookRequest(WM_HOOK_STOP);
     g_modeKeyHeld = false;
     g_keyConfigured = true;
     SaveSettings();
@@ -2968,7 +3023,7 @@ static void ApplySettings(DWORD vk, unsigned mask, const Opts& opts) {
     if (vk == VK_CAPITAL) ForceCapsLockOff();
     IndicatorSet(opts.indicator, g_mode.load(), opts.accent);
     UpdateTray(NIM_MODIFY);
-    SyncMouseHook();
+    HookRequest(WM_HOOK_SYNC);
 }
 
 static COLORREF KB_BG_TOP     = RGB(14, 14, 16);
@@ -3027,7 +3082,6 @@ static int KbContentX() { return KbSide() ? 220 : 28; }
 static int KbContentR() { return KB_CLIENT_W - 28; }
 static int KbContentW() { return KbContentR() - KbContentX(); }
 constexpr float KB_RADIUS = 10.0f;
-constexpr UINT_PTR KB_TIMER = 2;
 constexpr UINT_PTR KB_TIMER_SLOW = 5;
 constexpr int KB_TABS = 6;
 enum {
@@ -3038,7 +3092,7 @@ enum {
     KB_STY_0, KB_STY_1, KB_STY_2, KB_STY_3, KB_SLD_TIP,
     KB_IND_0, KB_IND_1, KB_IND_2, KB_IND_3, KB_IND_4,
     KB_SLD_R, KB_SLD_MATCH, KB_SLD_COOL, KB_TIMING_RESET,
-    KB_SW_STATUS, KB_SW_REMEMBER, KB_SW_UPDATE,
+    KB_SW_STATUS, KB_SW_REMEMBER, KB_SW_UPDATE, KB_CHECK_UPD,
     KB_ACC_0, KB_ACC_1, KB_ACC_2, KB_ACC_3, KB_ACC_4, KB_ACC_5, KB_ACC_6, KB_RESET,
     KB_STATS_RESET,
     KB_MAC_0, KB_MAC_1, KB_MAC_2, KB_MAC_3, KB_MAC_4, KB_MAC_5, KB_MAC_6, KB_MAC_7,
@@ -3070,22 +3124,7 @@ static int g_kbMsgKind = KB_MSG_NOTE;
 static int g_kbHover = KB_NONE, g_kbDown = KB_NONE;
 static int g_kbDrag = KB_NONE;
 static float g_kbHot[KB_NELEM] = {};
-static float g_kbOn[4] = {};
-static float g_kbSw[3] = {};
-static float g_kbSeg = 0;
-static float g_kbMac[MACRO_COUNT] = {};
-static float g_kbMSpd = 0;
-static float g_kbInd = 0;
-static float g_kbSl[4] = {};
-static float g_kbBar[4] = {};
-static float g_kbTabPos = 0;
-static float g_kbRing = 0;
-static int g_kbAccPrev = 0;
-static float g_kbAccT = 1;
-static float g_kbFlash = 0, g_kbErr = 0, g_kbFade = 0, g_kbPress = 0;
-static bool g_kbTimerOn = false;
-static bool g_kbClosing = false;
-static int g_kbSlide = 0;
+static bool g_kbTrackingMouse = false;
 static HFONT g_kbFontSmall = nullptr, g_kbFontTiny = nullptr, g_kbFontChip = nullptr, g_kbFontKey = nullptr,
              g_kbFontBtn = nullptr, g_kbFontNum = nullptr, g_kbFontTitle = nullptr, g_kbFontLabel = nullptr;
 static HICON g_kbIcon = nullptr;
@@ -3187,7 +3226,7 @@ static RECT KbSwatchRect(int i) {
 }
 static RECT KbRect(int id) {
     switch (id) {
-    case KB_MIN:          return { KbPx(KB_CLIENT_W - 84), KbPx(8), KbPx(KB_CLIENT_W - 52), KbPx(KB_TITLE_H - 8) };
+    case KB_MIN:          return { KbPx(KB_CLIENT_W - 72), KbPx(18), KbPx(KB_CLIENT_W - 54), KbPx(34) };
     case KB_CLOSE:        return { KbPx(KB_CLIENT_W - 46), KbPx(12), KbPx(KB_CLIENT_W - 16), KbPx(42) };
     case KB_CHANGE: {
         RECT key, mode;
@@ -3206,7 +3245,7 @@ static RECT KbRect(int id) {
         return KbMacChipRect(id - KB_MAC_0);
     case KB_MSPD_0: case KB_MSPD_1: case KB_MSPD_2:
         return KbMSpdRect(id - KB_MSPD_0);
-    case KB_MKEY:         return { KbPx(KbContentR() - 168), KbPx(376), KbPx(KbContentR() - 16), KbPx(408) };
+    case KB_MKEY:         return { KbPx(KbContentR() - 168), KbPx(388), KbPx(KbContentR() - 16), KbPx(420) };
     case KB_MODE_X: case KB_MODE_Z: case KB_MODE_C: case KB_MODE_V:
         return KbChipRect(id - KB_MODE_X + 1);
     case KB_STY_0: case KB_STY_1: case KB_STY_2: case KB_STY_3:
@@ -3220,6 +3259,10 @@ static RECT KbRect(int id) {
     case KB_SW_STATUS: return KbGenRow(0);
     case KB_SW_REMEMBER: return KbGenRow(1);
     case KB_SW_UPDATE: return KbGenRow(2);
+    case KB_CHECK_UPD: {
+        RECT sw = KbSwitchRect(2);
+        return { sw.left - KbPx(168), sw.top, sw.left - KbPx(10), sw.bottom };
+    }
     case KB_ACC_0: case KB_ACC_1: case KB_ACC_2: case KB_ACC_3: case KB_ACC_4: case KB_ACC_5: case KB_ACC_6:
         return KbSwatchRect(id - KB_ACC_0);
     }
@@ -3253,8 +3296,8 @@ static COLORREF KbMix(COLORREF a, COLORREF b, float t) {
     auto ch = [&](int x, int y) { return (int)(x + (y - x) * t + 0.5f); };
     return RGB(ch(GetRValue(a), GetRValue(b)), ch(GetGValue(a), GetGValue(b)), ch(GetBValue(a), GetBValue(b)));
 }
-static COLORREF AccBase() { return KbMix(KB_ACCENTS[g_kbAccPrev].base, KB_ACCENTS[g_kbOpts.accent].base, g_kbAccT); }
-static COLORREF AccHi() { return KbMix(KB_ACCENTS[g_kbAccPrev].hi, KB_ACCENTS[g_kbOpts.accent].hi, g_kbAccT); }
+static COLORREF AccBase() { return KB_ACCENTS[g_kbOpts.accent].base; }
+static COLORREF AccHi() { return KB_ACCENTS[g_kbOpts.accent].hi; }
 static COLORREF AccOn() {
     COLORREF b = AccBase();
     int lum = (GetRValue(b) * 30 + GetGValue(b) * 59 + GetBValue(b) * 11) / 100;
@@ -3343,10 +3386,10 @@ static void KbLiveStatus(std::wstring& text, COLORREF& dot) {
     text = L"Reconnecting";
     dot = KB_WARN;
 }
-static float KbRingTarget() {
-    char m = g_mode.load();
-    for (int i = 0; i < 4; i++) if (MODE_LETTERS[i] == m) return (float)(i + 1);
-    return 0.0f;
+static int KbActiveModeChip() {
+    const char mode = g_mode.load();
+    for (int i = 0; i < 4; ++i) if (MODE_LETTERS[i] == mode) return i + 1;
+    return 0;
 }
 static float KbSliderNorm(int idx, int v) {
     const Range& r = *KB_SLIDERS[idx].range;
@@ -3406,7 +3449,7 @@ static void KbSegmentedShapes(Gdiplus::Graphics& g, int n, RECT (*rectOf)(int), 
 static void KbSliderShapes(Gdiplus::Graphics& g, int id, COLORREF acc, COLORREF accHi) {
     int idx = KbSliderIdx(id);
     RECT t = KbTrack(id);
-    float p = std::clamp(g_kbSl[idx], 0.0f, 1.0f), hot = g_kbHot[id];
+    float p = KbSliderNorm(idx, g_kbOpts.*KB_SLIDERS[idx].field), hot = g_kbHot[id];
     bool drag = g_kbDrag == id;
     float x = t.left + (t.right - t.left) * p, cy = (t.top + t.bottom) / 2.0f;
     KbFillRound(g, t, (float)KbPx(3), RGB(255, 255, 255), 26);
@@ -3432,7 +3475,7 @@ struct KbPaintCache {
     HGDIOBJ old = nullptr, bgOld = nullptr;
     int w = 0, h = 0;
     COLORREF bgAcc = 0, bgHi = 0;
-    bool bgOk = false;
+    bool bgOk = false, frameOk = false;
     int bgTheme = -1;
     void Ensure(HDC ref, int W, int H) {
         if (!dc) dc = CreateCompatibleDC(ref);
@@ -3444,7 +3487,7 @@ struct KbPaintCache {
             old = SelectObject(dc, bmp);
             bgBmp = CreateCompatibleBitmap(ref, W, H);
             bgOld = SelectObject(bgDC, bgBmp);
-            w = W; h = H; bgOk = false;
+            w = W; h = H; bgOk = frameOk = false;
         }
     }
     void Free() {
@@ -3452,7 +3495,7 @@ struct KbPaintCache {
         if (bgDC) { if (bgBmp) SelectObject(bgDC, bgOld); DeleteDC(bgDC); }
         if (bmp) DeleteObject(bmp);
         if (bgBmp) DeleteObject(bgBmp);
-        dc = bgDC = nullptr; bmp = bgBmp = nullptr; old = bgOld = nullptr; w = h = 0; bgOk = false;
+        dc = bgDC = nullptr; bmp = bgBmp = nullptr; old = bgOld = nullptr; w = h = 0; bgOk = frameOk = false;
     }
 };
 static KbPaintCache g_kbPaint;
@@ -3729,7 +3772,21 @@ static void KbPaint(HWND hwnd) {
     GetClientRect(hwnd, &cr);
     int W = cr.right, H = cr.bottom;
     KbPaintCache& pc = g_kbPaint;
+    if (!wdc || W <= 0 || H <= 0) {
+        EndPaint(hwnd, &ps);
+        return;
+    }
     pc.Ensure(wdc, W, H);
+    const RECT& dirty = ps.rcPaint;
+    const auto present = [&] {
+        BitBlt(wdc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top,
+            pc.dc, dirty.left, dirty.top, SRCCOPY);
+        EndPaint(hwnd, &ps);
+    };
+    if (pc.frameOk) {
+        present();
+        return;
+    }
     HDC dc = pc.dc;
     SetBkMode(dc, TRANSPARENT);
 
@@ -3740,25 +3797,31 @@ static void KbPaint(HWND hwnd) {
     const bool capMacro = g_kbCapturing && g_kbCapTarget == 2;
     const COLORREF acc = AccBase(), accHi = AccHi();
 
-    std::wstring keyText = capMode ? std::wstring(L"Press a key") : KeyName(g_kbPending);
-    bool isNew = g_kbPending != g_modeVk.load();
+    const std::wstring keyText = tab == 0 ? (capMode ? std::wstring(L"Press a key") : KeyName(g_kbPending)) : std::wstring();
+    const bool isNew = g_kbPending != g_modeVk.load();
     RECT face = {};
 
     const wchar_t* modeNames[5] = { L"Off", L"X", L"Z", L"C", L"V" };
     RECT chip[5];
-    for (int i = 0; i < 5; i++) chip[i] = KbChipRect(i);
-    int activeChip = (int)(g_kbRing + 0.5f);
+    if (tab == 0) for (int i = 0; i < 5; i++) chip[i] = KbChipRect(i);
+    const int activeChip = tab == 0 ? KbActiveModeChip() : 0;
 
-    std::wstring modeLetter = g_mode.load() ? std::wstring(1, (wchar_t)g_mode.load()) : std::wstring(L"OFF");
-    unsigned sent[4], sentTotal = 0, maxSent = 1;
-    for (int i = 0; i < 4; i++) { sent[i] = g_stats.sent[i]; sentTotal += sent[i]; maxSent = std::max(maxSent, sent[i]); }
-    unsigned detected = g_stats.detected, ignored = g_stats.ignoredOff + g_stats.ignoredFocus;
-    RECT tile[3];
-    for (int k = 0; k < 3; k++) {
-        int gap = 16;
-        int tw = (KbContentW() - gap * 2) / 3;
-        int tx = KbContentX() + k * (tw + gap);
-        tile[k] = { KbPx(tx), KbPx(112), KbPx(tx + tw), KbPx(176) };
+    unsigned sent[4]{}, sentTotal = 0, maxSent = 1, detected = 0, ignored = 0;
+    RECT tile[3]{};
+    if (tab == 4) {
+        for (int i = 0; i < 4; ++i) {
+            sent[i] = g_stats.sent[i];
+            sentTotal += sent[i];
+            maxSent = std::max(maxSent, sent[i]);
+        }
+        detected = g_stats.detected;
+        ignored = g_stats.ignoredOff + g_stats.ignoredFocus;
+        constexpr int gap = 16;
+        const int tw = (KbContentW() - gap * 2) / 3;
+        for (int k = 0; k < 3; ++k) {
+            const int tx = KbContentX() + k * (tw + gap);
+            tile[k] = { KbPx(tx), KbPx(112), KbPx(tx + tw), KbPx(176) };
+        }
     }
     bool anyDirty = false;
     for (int i = 0; i < KB_TABS; i++) anyDirty |= KbTabDirty(i);
@@ -3814,15 +3877,16 @@ static void KbPaint(HWND hwnd) {
             g.DrawLine(&x, cx - s, cy + s, cx + s, cy - s);
             float hm = g_kbHot[KB_MIN];
             RECT mn = KbRect(KB_MIN);
-            if (hm > 0.01f) KbFillRound(g, mn, (float)KbPx(9), RGB(255, 255, 255), (BYTE)(22 * hm));
-            Gdiplus::Pen m(KbCol(KbMix(KB_TEXT_DIM, RGB(255, 255, 255), hm)), 3.0f);
+            if (hm > 0.01f) KbFillRound(g, mn, (float)KbPx(6), RGB(255, 255, 255), (BYTE)(22 * hm));
+            float mx = (mn.left + mn.right) / 2.0f, my = (mn.top + mn.bottom) / 2.0f, hs = (float)KbPx(4);
+            Gdiplus::Pen m(KbCol(KbMix(KB_TEXT_DIM, RGB(255, 255, 255), hm)), 1.6f);
             m.SetStartCap(Gdiplus::LineCapRound);
             m.SetEndCap(Gdiplus::LineCapRound);
-            g.DrawLine(&m, cx - (float)KbPx(46), cy, cx - (float)KbPx(24), cy);
+            g.DrawLine(&m, mx - hs, my, mx + hs, my);
         }
 
         for (int i = 0; i < KB_TABS; i++) {
-            float active = std::clamp(1.0f - fabsf(g_kbTabPos - (float)i), 0.0f, 1.0f);
+            float active = i == tab ? 1.0f : 0.0f;
             float hot = g_kbHot[KB_TAB_0 + i];
             RECT r = KbTabRect(i);
             if (!KbSide()) {
@@ -3836,7 +3900,7 @@ static void KbPaint(HWND hwnd) {
                 if (active > 0.01f) KbFillRound(g, r, KB_RADIUS, KbMix(KB_CARD_HI, acc, 0.35f), (BYTE)(255 * active));
             }
             if (KbSide()) {
-                float activeG = std::clamp(1.0f - fabsf(g_kbTabPos - (float)i), 0.0f, 1.0f);
+                float activeG = i == tab ? 1.0f : 0.0f;
                 COLORREF gc = KbMix(KB_TEXT_FAINT, KB_TEXT, std::max(activeG, hot));
                 KbTabGlyph(g, i, r, gc);
             }
@@ -3873,7 +3937,7 @@ static void KbPaint(HWND hwnd) {
                 KbStrokeRound(g, b, (float)KbPx(8), KbMix(KB_LINE, KB_TEXT_DIM, 0.7f * t));
             }
             for (int i = 0; i < 5; i++) {
-                float on = i == 0 ? 0.0f : g_kbOn[i - 1], hot = i == 0 ? 0.0f : g_kbHot[KB_MODE_X + i - 1];
+                float on = i == 0 ? 0.0f : ((g_kbMask >> (i - 1)) & 1u), hot = i == 0 ? 0.0f : g_kbHot[KB_MODE_X + i - 1];
                 COLORREF fill = KbMix(KbMix(KB_CHIP, RGB(255, 255, 255), 0.06f * hot), KbMix(KB_CHIP, acc, 0.22f), on);
                 COLORREF edge = KbMix(KbMix(KB_LINE, KB_TEXT_DIM, hot), acc, on);
                 KbFillRound(g, chip[i], (float)KbPx(8), fill);
@@ -3887,12 +3951,12 @@ static void KbPaint(HWND hwnd) {
             RECT cardB = KbCard(264, 372);
             KbFillRound(g, cardB, KB_RADIUS, KB_CARD);
             KbStrokeRound(g, cardB, KB_RADIUS, KB_LINE, 220);
-            KbSegmentedShapes(g, TIP_STYLES, KbSegRect, g_kbSeg, KB_STY_0, acc, accHi);
+            KbSegmentedShapes(g, TIP_STYLES, KbSegRect, g_kbOpts.tipStyle, KB_STY_0, acc, accHi);
             KbSliderShapes(g, KB_SLD_TIP, acc, accHi);
-            KbSegmentedShapes(g, IND_CHOICES, KbIndRect, g_kbInd, KB_IND_0, acc, accHi);
+            KbSegmentedShapes(g, IND_CHOICES, KbIndRect, g_kbOpts.indicator, KB_IND_0, acc, accHi);
             for (int i = 1; i < IND_CHOICES; i++) {
                 RECT s = KbIndRect(i);
-                float closeness = std::clamp(1.0f - fabsf(g_kbInd - (float)i), 0.0f, 1.0f);
+                float closeness = std::clamp(1.0f - fabsf(g_kbOpts.indicator - (float)i), 0.0f, 1.0f);
                 COLORREF c = KbMix(KbMix(KB_TEXT_FAINT, KB_TEXT_DIM, g_kbHot[KB_IND_0 + i]), AccOn(), closeness);
                 float cx = (s.left + s.right) / 2.0f, cy = (s.top + s.bottom) / 2.0f, gw = (float)KbPx(22), gh = (float)KbPx(14);
                 Gdiplus::GraphicsPath screen;
@@ -3916,14 +3980,22 @@ static void KbPaint(HWND hwnd) {
             RECT cardB = KbCard(284, 456);
             KbFillRound(g, cardB, KB_RADIUS, KB_CARD);
             KbStrokeRound(g, cardB, KB_RADIUS, KB_LINE, 220);
+            const bool switches[] = { g_kbOpts.statusTip, g_kbOpts.rememberPos, g_kbOpts.autoUpdate };
             for (int row = 0; row < 3; row++) {
                 RECT sw = KbSwitchRect(row);
-                float t = g_kbSw[row], rad = (sw.bottom - sw.top) / 2.0f;
+                float t = switches[row], rad = (sw.bottom - sw.top) / 2.0f;
                 KbFillRound(g, sw, rad, KbMix(RGB(88, 98, 112), acc, t));
                 float d = (float)KbPx(16);
                 float kx = sw.left + KbPx(3) + ((sw.right - sw.left) - KbPx(6) - d) * t, ky = (sw.top + sw.bottom) / 2.0f - d / 2;
                 Gdiplus::SolidBrush knob(KbCol(RGB(244, 244, 246)));
                 g.FillEllipse(&knob, kx, ky, d, d);
+            }
+            {
+                RECT cb = KbRect(KB_CHECK_UPD);
+                float ct = g_kbHot[KB_CHECK_UPD];
+                bool cdown = g_kbHover == KB_CHECK_UPD && g_kbDown == KB_CHECK_UPD;
+                KbFillRound(g, cb, (float)KbPx(8), RGB(255, 255, 255), (BYTE)(cdown ? 6 : 10 + 16 * ct));
+                KbStrokeRound(g, cb, (float)KbPx(8), KbMix(KB_LINE, acc, 0.35f + 0.65f * ct));
             }
             for (int i = 0; i < ACCENT_COUNT; i++) {
                 RECT sr = KbSwatchRect(i);
@@ -3967,7 +4039,7 @@ static void KbPaint(HWND hwnd) {
                 KbStrokeRound(g, lc, (float)KbPx(6), acc, 190);
                 RECT track = { KbPx(KbContentX() + 68), KbPx(y + 6), KbPx(KbContentR() - 72), KbPx(y + 12) };
                 KbFillRound(g, track, (float)KbPx(3), RGB(255, 255, 255), 18);
-                RECT fill = { track.left, track.top, track.left + (LONG)((track.right - track.left) * g_kbBar[i]), track.bottom };
+                RECT fill = { track.left, track.top, track.left + (LONG)((track.right - track.left) * ((float)sent[i] / maxSent)), track.bottom };
                 if (fill.right - fill.left > 2) {
                     Gdiplus::LinearGradientBrush fb(KbRectF(fill), KbCol(acc), KbCol(accHi), Gdiplus::LinearGradientModeHorizontal);
                     KbFillRound(g, fill, (float)KbPx(3), fb);
@@ -3987,13 +4059,13 @@ static void KbPaint(HWND hwnd) {
             KbStrokeRound(g, cardC, KB_RADIUS, KB_LINE, 220);
             for (int i = 0; i < MACRO_COUNT; i++) {
                 RECT c = KbMacChipRect(i);
-                float on = g_kbMac[i], hot = g_kbHot[KB_MAC_0 + i];
+                float on = ((g_kbOpts.macros >> i) & 1u), hot = g_kbHot[KB_MAC_0 + i];
                 COLORREF fill = KbMix(KbMix(KB_CHIP, RGB(255, 255, 255), 0.07f * hot), KbMix(KB_CHIP, acc, 0.2f), on);
                 COLORREF edge = KbMix(KbMix(KB_LINE, RGB(96, 96, 106), hot), acc, on);
                 KbFillRound(g, c, KB_RADIUS, fill);
                 KbStrokeRound(g, c, KB_RADIUS, edge, (BYTE)(170 + 85 * on));
             }
-            KbSegmentedShapes(g, MACRO_SPEED_COUNT, KbMSpdRect, g_kbMSpd, KB_MSPD_0, acc, accHi);
+            KbSegmentedShapes(g, MACRO_SPEED_COUNT, KbMSpdRect, g_kbOpts.macroSpeed, KB_MSPD_0, acc, accHi);
             RECT mb = KbRect(KB_MKEY);
             float mt = g_kbHot[KB_MKEY];
             bool mdown = g_kbHover == KB_MKEY && g_kbDown == KB_MKEY;
@@ -4028,7 +4100,7 @@ static void KbPaint(HWND hwnd) {
     for (int i = 0; i < KB_TABS; i++) {
         RECT r = KbTabRect(i);
         RECT tr = KbSide() ? RECT{ r.left + KbPx(36), r.top, r.right - KbPx(8), r.bottom } : r;
-        float active = std::clamp(1.0f - fabsf(g_kbTabPos - (float)i), 0.0f, 1.0f);
+        float active = i == tab ? 1.0f : 0.0f;
         KbText(dc, KB_TAB_NAMES[i], tr, g_kbFontBtn,
             KbMix(KbMix(KB_TEXT_FAINT, KB_TEXT_DIM, g_kbHot[KB_TAB_0 + i]), KB_TEXT, active),
             KbSide() ? DT_LEFT : DT_CENTER);
@@ -4046,7 +4118,7 @@ static void KbPaint(HWND hwnd) {
         KbText(dc, L"Enabled modes", { modeCard.left + KbPx(18), modeCard.top + KbPx(12), modeCard.right - KbPx(16), modeCard.top + KbPx(34) }, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
         for (int i = 0; i < 5; i++) {
             COLORREF c = KB_TEXT_DIM;
-            if (i > 0) c = KbMix(KbMix(KB_TEXT_FAINT, KB_TEXT, g_kbHot[KB_MODE_X + i - 1]), accHi, g_kbOn[i - 1]);
+            if (i > 0) c = KbMix(KbMix(KB_TEXT_FAINT, KB_TEXT, g_kbHot[KB_MODE_X + i - 1]), accHi, ((g_kbMask >> (i - 1)) & 1u));
             if (i == activeChip) c = KB_TEXT;
             KbText(dc, modeNames[i], chip[i], g_kbFontChip, c, DT_CENTER);
         }
@@ -4057,7 +4129,7 @@ static void KbPaint(HWND hwnd) {
         RECT rs = KbSliderRow(KB_SLD_TIP);
         KbText(dc, L"STYLE", { KbPx(KbContentX() + 16), KbPx(122), KbPx(KbContentR() - 16), KbPx(138) }, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
         for (int i = 0; i < TIP_STYLES; i++) {
-            float closeness = std::clamp(1.0f - fabsf(g_kbSeg - (float)i), 0.0f, 1.0f);
+            float closeness = std::clamp(1.0f - fabsf(g_kbOpts.tipStyle - (float)i), 0.0f, 1.0f);
             COLORREF c = KbMix(KbMix(KB_TEXT_FAINT, KB_TEXT_DIM, g_kbHot[KB_STY_0 + i]), AccOn(), closeness);
             KbText(dc, STYLE_NAME[i], KbSegRect(i), g_kbFontChip, c, DT_CENTER);
         }
@@ -4068,7 +4140,7 @@ static void KbPaint(HWND hwnd) {
         KbText(dc, L"A small pill that stays while Roblox is focused.",
             { KbPx(KbContentX() + 16), KbPx(292), KbPx(KbContentR() - 16), KbPx(304) }, g_kbFontTiny, KB_TEXT_FAINT, DT_LEFT);
         {
-            float closeness = std::clamp(1.0f - fabsf(g_kbInd - 0.0f), 0.0f, 1.0f);
+            float closeness = std::clamp(1.0f - fabsf(g_kbOpts.indicator - 0.0f), 0.0f, 1.0f);
             COLORREF c = KbMix(KbMix(KB_TEXT_FAINT, KB_TEXT_DIM, g_kbHot[KB_IND_0]), AccOn(), closeness);
             KbText(dc, L"Off", KbIndRect(0), g_kbFontChip, c, DT_CENTER);
         }
@@ -4091,9 +4163,10 @@ static void KbPaint(HWND hwnd) {
         KbText(dc, L"Remember position", { r1.left, r1.top + 4, KbSwitchRect(1).left - KbPx(10), r1.top + 22 }, g_kbFontBtn, KB_TEXT, DT_LEFT);
         KbText(dc, L"Open this window where you left it",
             { r1.left, r1.top + 22, KbSwitchRect(1).left - KbPx(10), r1.top + 36 }, g_kbFontTiny, KB_TEXT_FAINT, DT_LEFT);
-        KbText(dc, L"Auto update", { r2.left, r2.top + 4, KbSwitchRect(2).left - KbPx(10), r2.top + 22 }, g_kbFontBtn, KB_TEXT, DT_LEFT);
-        KbText(dc, std::wstring(L"Checks GitHub for new builds (v") + APP_VERSION + L")",
-            { r2.left, r2.top + 22, KbSwitchRect(2).left - KbPx(10), r2.top + 36 }, g_kbFontTiny, KB_TEXT_FAINT, DT_LEFT);
+        KbText(dc, L"Auto update from GitHub", { r2.left, r2.top + 4, KbRect(KB_CHECK_UPD).left - KbPx(8), r2.top + 22 }, g_kbFontBtn, KB_TEXT, DT_LEFT);
+        KbText(dc, std::wstring(L"On for every copy (v") + APP_VERSION + L")",
+            { r2.left, r2.top + 22, KbRect(KB_CHECK_UPD).left - KbPx(8), r2.top + 36 }, g_kbFontTiny, KB_TEXT_FAINT, DT_LEFT);
+        KbText(dc, L"Check for updates", KbRect(KB_CHECK_UPD), g_kbFontTiny, KbMix(KB_TEXT, accHi, g_kbHot[KB_CHECK_UPD]), DT_CENTER);
         KbText(dc, L"THEME", { KbPx(KbContentX() + 16), KbPx(296), KbPx(KbContentR() - 16), KbPx(312) }, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
         KbText(dc, KB_ACCENTS[g_kbOpts.accent].name, { KbPx(KbContentX() + 180), KbPx(296), KbPx(KbContentR() - 16), KbPx(312) }, g_kbFontTiny, KB_TEXT_FAINT, DT_RIGHT);
         KbText(dc, L"Hide from taskbar", { KbPx(KbContentX() + 16), KbPx(384), KbPx(KbContentR() - 180), KbPx(416) }, g_kbFontBtn, KB_TEXT, DT_LEFT);
@@ -4135,28 +4208,28 @@ static void KbPaint(HWND hwnd) {
         KbText(dc, L"SPAM KEYS", { KbPx(KbContentX() + 16), KbPx(122), KbPx(KbContentR() - 16), KbPx(138) }, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
         for (int i = 0; i < MACRO_COUNT; i++)
             KbText(dc, MACRO_KEYS[i].label, KbMacChipRect(i), g_kbFontChip,
-                KbMix(KbMix(KB_TEXT_FAINT, KB_TEXT_DIM, g_kbHot[KB_MAC_0 + i]), accHi, g_kbMac[i]), DT_CENTER);
+                KbMix(KbMix(KB_TEXT_FAINT, KB_TEXT_DIM, g_kbHot[KB_MAC_0 + i]), accHi, ((g_kbOpts.macros >> i) & 1u)), DT_CENTER);
         KbText(dc, L"Click a key to turn its spam on or off. M1 only runs while Roblox is focused.",
             { KbPx(KbContentX() + 16), KbPx(238), KbPx(KbContentR() - 16), KbPx(252) }, g_kbFontTiny, KB_TEXT_FAINT, DT_LEFT);
         KbText(dc, L"That key is only tapped, never held. Every other key still works.",
             { KbPx(KbContentX() + 16), KbPx(252), KbPx(KbContentR() - 16), KbPx(266) }, g_kbFontTiny, KB_TEXT_FAINT, DT_LEFT);
         KbText(dc, L"SPEED", { KbPx(KbContentX() + 16), KbPx(294), KbPx(KbContentR() - 16), KbPx(310) }, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
         for (int i = 0; i < MACRO_SPEED_COUNT; i++) {
-            float closeness = std::clamp(1.0f - fabsf(g_kbMSpd - (float)i), 0.0f, 1.0f);
+            float closeness = std::clamp(1.0f - fabsf(g_kbOpts.macroSpeed - (float)i), 0.0f, 1.0f);
             COLORREF c = KbMix(KbMix(KB_TEXT_FAINT, KB_TEXT_DIM, g_kbHot[KB_MSPD_0 + i]), AccOn(), closeness);
             KbText(dc, SPEED_NAME[i], KbMSpdRect(i), g_kbFontChip, c, DT_CENTER);
         }
-        KbText(dc, L"Pause / resume key", { KbPx(KbContentX() + 16), KbPx(376), KbPx(540), KbPx(400) }, g_kbFontBtn, KB_TEXT, DT_LEFT);
+        KbText(dc, L"Pause / resume key", { KbPx(KbContentX() + 16), KbPx(384), KbPx(KbContentR() - 184), KbPx(406) }, g_kbFontBtn, KB_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         KbText(dc, capMacro ? std::wstring(L"Press a key")
                             : (g_kbOpts.macroToggleKey ? KeyName(g_kbOpts.macroToggleKey) : std::wstring(L"None")),
             KbRect(KB_MKEY), g_kbFontBtn,
             capMacro ? accHi : KbMix(KB_TEXT_DIM, KB_TEXT, g_kbHot[KB_MKEY]), DT_CENTER);
         if (g_kbMsgKind == KB_MSG_ERROR)
-            KbText(dc, g_kbMsg, { KbPx(KbContentX() + 16), KbPx(408), KbPx(KbContentR() - 16), KbPx(426) }, g_kbFontTiny, KB_ERROR, DT_LEFT);
+            KbText(dc, g_kbMsg, { KbPx(KbContentX() + 16), KbPx(406), KbPx(KbContentR() - 184), KbPx(424) }, g_kbFontTiny, KB_ERROR, DT_LEFT);
         else
             KbText(dc, g_macrosPaused ? std::wstring(L"Macros are paused right now.")
                        : (g_opts.macros ? std::wstring(L"On in any window. M1 only works in Roblox.") : std::wstring(L"No macro keys are saved yet.")),
-                { KbPx(KbContentX() + 16), KbPx(408), KbPx(KbContentR() - 16), KbPx(426) }, g_kbFontTiny, g_macrosPaused ? KB_WARN : KB_TEXT_FAINT, DT_LEFT);
+                { KbPx(KbContentX() + 16), KbPx(406), KbPx(KbContentR() - 184), KbPx(424) }, g_kbFontTiny, g_macrosPaused ? KB_WARN : KB_TEXT_FAINT, DT_LEFT);
     }
 
     if (anyDirty)
@@ -4184,26 +4257,10 @@ static void KbPaint(HWND hwnd) {
             { KbPx(360), fy, KbPx(KB_CLIENT_W - 20), fy + KbPx(KB_FOOTER_H) }, g_kbFontTiny, KB_TEXT_FAINT, DT_RIGHT);
     }
 
-    BitBlt(wdc, 0, 0, W, H, dc, 0, 0, SRCCOPY);
-    EndPaint(hwnd, &ps);
+    pc.frameOk = true;
+    present();
 }
 
-static bool KbStep(float& v, float target, float rate) {
-    float d = target - v;
-    if (fabsf(d) < 0.01f) { v = target; return false; }
-    v += d * rate;
-    return true;
-}
-static void KbKick(HWND hwnd) {
-    if (g_kbTimerOn) return;
-    g_kbTimerOn = true;
-    SetTimer(hwnd, KB_TIMER, 48, nullptr);
-}
-static void KbClose(HWND hwnd) {
-    if (g_kbClosing) return;
-    g_kbClosing = true;
-    KbKick(hwnd);
-}
 static void KbRefreshMsg() {
     if (g_kbCapturing) {
         g_kbMsg = g_kbCapTarget >= 1 ? L"Press a key. Backspace clears it, Esc cancels."
@@ -4222,16 +4279,20 @@ static void KbRefreshMsg() {
     g_kbMsgKind = (keyNew || modesNew || optsNew) ? KB_MSG_NEW : KB_MSG_NOTE;
 }
 static void KbRepaint(HWND hwnd) {
-    InvalidateRect(hwnd, nullptr, FALSE);
-    KbKick(hwnd);
+    g_kbPaint.frameOk = false;
+    if (!IsIconic(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
+}
+static void KbUpdateStatsTimer(HWND hwnd) {
+    if (g_kbTab == 4 && !IsIconic(hwnd)) SetTimer(hwnd, KB_TIMER_SLOW, 1000, nullptr);
+    else KillTimer(hwnd, KB_TIMER_SLOW);
 }
 static void KbSetTab(HWND hwnd, int tab) {
     if (g_kbTab == tab) return;
     g_kbTab = tab;
     if (g_kbCapturing) { g_kbCapturing = false; KbRefreshMsg(); }
     g_kbHover = KB_NONE;
-    if (tab == 4) SetTimer(hwnd, KB_TIMER_SLOW, 1000, nullptr);
-    else KillTimer(hwnd, KB_TIMER_SLOW);
+    for (float& hot : g_kbHot) hot = 0;
+    KbUpdateStatsTimer(hwnd);
     KbRepaint(hwnd);
 }
 static void KbToggleCaptureMacro(HWND hwnd) {
@@ -4245,7 +4306,6 @@ static void KbToggleMacro(HWND hwnd, int i) {
     if (!(g_kbOpts.macros & (1u << i)) && (vk == g_kbPending || vk == (DWORD)g_kbOpts.hideKey)) {
         g_kbMsg = std::wstring(MACRO_KEYS[i].label) + L" is your mode or hide key, so it can't be a macro.";
         g_kbMsgKind = KB_MSG_ERROR;
-        g_kbErr = 1.0f;
         KbRepaint(hwnd);
         return;
     }
@@ -4282,7 +4342,13 @@ static void KbToggleMode(HWND hwnd, int i) {
     KbRepaint(hwnd);
 }
 static void KbToggleSwitch(HWND hwnd, int which) {
-    bool& v = which == 0 ? g_kbOpts.statusTip : which == 1 ? g_kbOpts.rememberPos : g_kbOpts.autoUpdate;
+    if (which == 2) {
+        g_kbOpts.autoUpdate = true;
+        KbRefreshMsg();
+        KbRepaint(hwnd);
+        return;
+    }
+    bool& v = which == 0 ? g_kbOpts.statusTip : g_kbOpts.rememberPos;
     v = !v;
     KbRefreshMsg();
     KbRepaint(hwnd);
@@ -4309,9 +4375,7 @@ static void KbSetIndicator(HWND hwnd, int i) {
 }
 static void KbSetAccent(HWND hwnd, int i) {
     if (i == g_kbOpts.accent) return;
-    g_kbAccPrev = g_kbOpts.accent;
     g_kbOpts.accent = i;
-    g_kbAccT = 0;
     if (g_kbOpts.tipStyle != 0) KbPreviewTip();
     if (g_kbOpts.indicator) IndicatorPreview(g_kbOpts.indicator, g_mode.load(), i);
     KbRefreshMsg();
@@ -4323,8 +4387,9 @@ static void KbDragTo(HWND hwnd, int x) {
     RECT t = KbTrack(g_kbDrag);
     int v = KbSliderFromT(idx, (float)(x - t.left) / (float)(t.right - t.left));
     int& field = g_kbOpts.*KB_SLIDERS[idx].field;
-    if (v != field) { field = v; KbRefreshMsg(); }
-    g_kbSl[idx] = KbSliderNorm(idx, v);
+    if (v == field) return;
+    field = v;
+    KbRefreshMsg();
     KbRepaint(hwnd);
 }
 static void KbResetTiming(HWND hwnd) {
@@ -4338,12 +4403,10 @@ static void KbReset(HWND hwnd) {
     g_kbCapturing = false;
     g_kbPending = DEFAULT_MODE_VK;
     g_kbMask = ALL_MODES;
-    int oldAccent = g_kbOpts.accent, oldInd = g_kbOpts.indicator;
+    const int oldInd = g_kbOpts.indicator;
     g_kbOpts = Opts();
-    if (g_kbOpts.accent != oldAccent) { g_kbAccPrev = oldAccent; g_kbAccT = 0; }
     if (g_kbOpts.indicator != oldInd) IndicatorPreview(g_kbOpts.indicator, g_mode.load(), g_kbOpts.accent);
     KbRefreshMsg();
-    g_kbFlash = 1.0f;
     KbRepaint(hwnd);
 }
 
@@ -4372,10 +4435,20 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         return HTCLIENT;
     }
     case WM_CLOSE:
-        KbClose(hwnd);
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_SIZE:
+        KbUpdateStatsTimer(hwnd);
+        if (wp != SIZE_MINIMIZED) KbRepaint(hwnd);
         return 0;
     case WM_APP_REFRESH:
         KbRepaint(hwnd);
+        return 0;
+    case WM_APP_CHECK_UPDATE:
+        if (g_kbTab != 3) KbSetTab(hwnd, 3);
+        g_kbHot[KB_CHECK_UPD] = 1.0f;
+        KbRepaint(hwnd);
+        StartUpdateCheck(true);
         return 0;
     case WM_ACTIVATE:
         g_kbIsFg.store(LOWORD(wp) != WA_INACTIVE);
@@ -4386,7 +4459,7 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         }
         break;
     case WM_APP_KEY_CAPTURED: {
-        if (g_kbClosing || !g_kbCapturing || g_kbTab != (g_kbCapTarget == 2 ? 5 : g_kbCapTarget == 1 ? 3 : 0)) return 0;
+        if (!g_kbCapturing || g_kbTab != (g_kbCapTarget == 2 ? 5 : g_kbCapTarget == 1 ? 3 : 0)) return 0;
         DWORD vk = (DWORD)wp;
         if (vk == VK_ESCAPE) {
             g_kbCapturing = false;
@@ -4396,107 +4469,41 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 g_kbOpts.macroToggleKey = 0;
                 g_kbCapturing = false;
                 KbRefreshMsg();
-                g_kbFlash = 1.0f;
             } else if (!IsAllowedMacroToggleKey(vk, g_kbPending, (DWORD)g_kbOpts.hideKey)) {
                 g_kbMsg = KeyName(vk) + L" can't be used, pick another.";
                 g_kbMsgKind = KB_MSG_ERROR;
-                g_kbErr = 1.0f;
             } else {
                 g_kbOpts.macroToggleKey = vk;
                 g_kbCapturing = false;
                 KbRefreshMsg();
-                g_kbFlash = 1.0f;
             }
         } else if (g_kbCapTarget == 1) {
             if (vk == VK_BACK) {
                 g_kbOpts.hideKey = 0;
                 g_kbCapturing = false;
                 KbRefreshMsg();
-                g_kbFlash = 1.0f;
             } else if (!IsAllowedModeKey(vk) || vk == g_kbPending || vk == g_kbOpts.macroToggleKey) {
                 g_kbMsg = KeyName(vk) + L" can't be used, pick another.";
                 g_kbMsgKind = KB_MSG_ERROR;
-                g_kbErr = 1.0f;
             } else {
                 g_kbOpts.hideKey = (int)vk;
                 g_kbCapturing = false;
                 KbRefreshMsg();
-                g_kbFlash = 1.0f;
             }
         } else if (!IsAllowedModeKey(vk)) {
             g_kbMsg = vk == SORU_VK ? std::wstring(L"R is your Soru key, pick another.")
                                     : KeyName(vk) + L" can't be used, pick another.";
             g_kbMsgKind = KB_MSG_ERROR;
-            g_kbErr = 1.0f;
         } else {
             g_kbPending = vk;
             g_kbCapturing = false;
             KbRefreshMsg();
-            g_kbFlash = 1.0f;
-            g_kbPress = 1.0f;
         }
         KbRepaint(hwnd);
         return 0;
     }
     case WM_TIMER:
-        if (wp == KB_TIMER_SLOW) {
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
-        }
-        if (wp == KB_TIMER) {
-            if (IsIconic(hwnd)) return 0;
-            bool busy = false;
-            for (int id = KB_MIN; id < KB_NELEM; id++)
-                busy |= KbStep(g_kbHot[id], g_kbHover == id ? 1.0f : 0.0f, 0.35f);
-            for (int i = 0; i < 4; i++)
-                busy |= KbStep(g_kbOn[i], (g_kbMask >> i) & 1 ? 1.0f : 0.0f, 0.3f);
-            busy |= KbStep(g_kbSw[0], g_kbOpts.statusTip ? 1.0f : 0.0f, 0.3f);
-            busy |= KbStep(g_kbSw[1], g_kbOpts.rememberPos ? 1.0f : 0.0f, 0.3f);
-            busy |= KbStep(g_kbSw[2], g_kbOpts.autoUpdate ? 1.0f : 0.0f, 0.3f);
-            busy |= KbStep(g_kbSeg, (float)g_kbOpts.tipStyle, 0.3f);
-            for (int i = 0; i < MACRO_COUNT; i++) busy |= KbStep(g_kbMac[i], (g_kbOpts.macros >> i) & 1 ? 1.0f : 0.0f, 0.3f);
-            busy |= KbStep(g_kbMSpd, (float)g_kbOpts.macroSpeed, 0.3f);
-            busy |= KbStep(g_kbInd, (float)g_kbOpts.indicator, 0.3f);
-            for (int i = 0; i < 4; i++)
-                if (g_kbDrag != KB_SLIDERS[i].id) busy |= KbStep(g_kbSl[i], KbSliderNorm(i, g_kbOpts.*KB_SLIDERS[i].field), 0.35f);
-            {
-                unsigned top = 1;
-                for (int i = 0; i < 4; i++) top = std::max(top, (unsigned)g_stats.sent[i]);
-                for (int i = 0; i < 4; i++) busy |= KbStep(g_kbBar[i], (float)g_stats.sent[i] / (float)top, 0.25f);
-            }
-            busy |= KbStep(g_kbTabPos, (float)g_kbTab, 0.28f);
-            busy |= KbStep(g_kbRing, KbRingTarget(), 0.26f);
-            if (g_kbAccT < 1.0f) { g_kbAccT = std::min(1.0f, g_kbAccT + 0.09f); busy |= g_kbAccT < 1.0f; }
-            if (g_kbFlash > 0) { g_kbFlash = std::max(0.0f, g_kbFlash - 0.045f); busy |= g_kbFlash > 0; }
-            if (g_kbErr > 0) { g_kbErr = std::max(0.0f, g_kbErr - 0.03f); busy |= g_kbErr > 0; }
-            if (g_kbPress > 0) { g_kbPress = std::max(0.0f, g_kbPress - 0.12f); busy |= g_kbPress > 0; }
-            float target = g_kbClosing ? 0.0f : 1.0f;
-            if (g_kbFade != target) {
-                float step = g_kbClosing ? 0.14f : 0.10f;
-                g_kbFade = g_kbFade < target ? std::min(target, g_kbFade + step) : std::max(target, g_kbFade - step);
-                float e = g_kbFade * g_kbFade * (3.0f - 2.0f * g_kbFade);
-                SetLayeredWindowAttributes(hwnd, 0, (BYTE)(255 * e + 0.5f), LWA_ALPHA);
-                int slide = (int)((1.0f - e) * KbPx(10) + 0.5f);
-                if (slide != g_kbSlide) {
-                    RECT wr;
-                    GetWindowRect(hwnd, &wr);
-                    SetWindowPos(hwnd, nullptr, wr.left, wr.top - g_kbSlide + slide, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                    g_kbSlide = slide;
-                }
-                busy |= g_kbFade != target;
-            }
-            if (g_kbClosing && g_kbFade <= 0.0f) {
-                KillTimer(hwnd, KB_TIMER);
-                g_kbTimerOn = false;
-                DestroyWindow(hwnd);
-                return 0;
-            }
-            InvalidateRect(hwnd, nullptr, FALSE);
-            if (!busy) {
-                KillTimer(hwnd, KB_TIMER);
-                g_kbTimerOn = false;
-            }
-        }
+        if (wp == KB_TIMER_SLOW && g_kbTab == 4 && !IsIconic(hwnd)) KbRepaint(hwnd);
         return 0;
     case WM_MOUSEMOVE: {
         if (g_kbDrag) {
@@ -4506,15 +4513,21 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         int hit = KbHit((int)(short)LOWORD(lp), (int)(short)HIWORD(lp));
         if (hit != g_kbHover) {
             g_kbHover = hit;
-            KbKick(hwnd);
+            for (int id = KB_MIN; id < KB_NELEM; ++id) g_kbHot[id] = id == hit ? 1.0f : 0.0f;
+            KbRepaint(hwnd);
         }
-        TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
-        TrackMouseEvent(&tme);
+        if (!g_kbTrackingMouse) {
+            TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+            g_kbTrackingMouse = TrackMouseEvent(&tme) != FALSE;
+        }
         return 0;
     }
     case WM_MOUSELEAVE:
+        g_kbTrackingMouse = false;
+        if (g_kbHover == KB_NONE) return 0;
         g_kbHover = KB_NONE;
-        KbKick(hwnd);
+        for (int id = KB_MIN; id < KB_NELEM; ++id) g_kbHot[id] = 0.0f;
+        KbRepaint(hwnd);
         return 0;
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT && (g_kbHover || g_kbDrag)) {
@@ -4523,7 +4536,6 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         }
         break;
     case WM_LBUTTONDOWN: {
-        if (g_kbClosing) return 0;
         int hit = KbHit((int)(short)LOWORD(lp), (int)(short)HIWORD(lp));
         if (KbSliderIdx(hit) >= 0) {
             g_kbDrag = hit;
@@ -4533,7 +4545,7 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         }
         g_kbDown = hit;
         if (g_kbDown) SetCapture(hwnd);
-        InvalidateRect(hwnd, nullptr, FALSE);
+        KbRepaint(hwnd);
         return 0;
     }
     case WM_LBUTTONUP: {
@@ -4556,6 +4568,7 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             else if (pressed == KB_SW_STATUS) KbToggleSwitch(hwnd, 0);
             else if (pressed == KB_SW_REMEMBER) KbToggleSwitch(hwnd, 1);
             else if (pressed == KB_SW_UPDATE) KbToggleSwitch(hwnd, 2);
+            else if (pressed == KB_CHECK_UPD) StartUpdateCheck(true);
             else if (pressed >= KB_ACC_0 && pressed <= KB_ACC_6) KbSetAccent(hwnd, pressed - KB_ACC_0);
             else if (pressed == KB_TIMING_RESET) KbResetTiming(hwnd);
             else if (pressed == KB_RESET) KbReset(hwnd);
@@ -4571,18 +4584,18 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                     ApplySettings(g_kbPending, g_kbMask, g_kbOpts);
                     if (g_opts.statusTip) ShowTip(L"Mode key: " + KeyName(g_kbPending) + L"\n" + CycleText(), STATUS_TIP_MS);
                 }
-                KbClose(hwnd);
+                DestroyWindow(hwnd);
             }
             return 0;
         }
-        InvalidateRect(hwnd, nullptr, FALSE);
+        KbRepaint(hwnd);
         return 0;
     }
     case WM_DESTROY:
         g_kbHwnd = nullptr;
         g_kbIsFg.store(false);
         if (g_mainHwnd) ShowWindow(g_mainHwnd, g_taskbarHidden ? SW_HIDE : SW_SHOWMINNOACTIVE);
-        g_kbTimerOn = false;
+        g_kbTrackingMouse = false;
         g_kbPaint.Free();
         for (HFONT* f : { &g_kbFontSmall, &g_kbFontTiny, &g_kbFontChip, &g_kbFontKey, &g_kbFontBtn, &g_kbFontNum,
                           &g_kbFontTitle, &g_kbFontLabel }) {
@@ -4596,9 +4609,12 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         IndicatorSet(g_opts.indicator, g_mode.load(), g_opts.accent);
         if (g_opts.rememberPos) {
             RECT wr;
-            if (GetWindowRect(hwnd, &wr) && (wr.left != g_winX || wr.top - g_kbSlide != g_winY)) {
+            WINDOWPLACEMENT placement{ sizeof(placement) };
+            const BOOL positioned = IsIconic(hwnd) ? GetWindowPlacement(hwnd, &placement) : GetWindowRect(hwnd, &wr);
+            if (positioned && IsIconic(hwnd)) wr = placement.rcNormalPosition;
+            if (positioned && (wr.left != g_winX || wr.top != g_winY)) {
                 g_winX = wr.left;
-                g_winY = wr.top - g_kbSlide;
+                g_winY = wr.top;
                 SaveSettings();
             }
         }
@@ -4624,6 +4640,8 @@ static void SyncTaskbar() {
 static void OpenKeybindDialog(bool firstRun) {
     if (g_kbHwnd) {
         if (g_mainHwnd) ShowWindow(g_mainHwnd, SW_HIDE);
+        if (IsIconic(g_kbHwnd)) ShowWindow(g_kbHwnd, SW_RESTORE);
+        else ShowWindow(g_kbHwnd, SW_SHOW);
         SetForegroundWindow(g_kbHwnd);
         return;
     }
@@ -4650,36 +4668,15 @@ static void OpenKeybindDialog(bool firstRun) {
 
     g_kbFirstRun = firstRun;
     g_kbTab = 0;
-    g_kbTabPos = 0;
     g_kbPending = g_modeVk.load();
     g_kbCapturing = false;
     g_kbMask = g_modeMask.load();
     g_kbOpts = g_opts;
-    for (int i = 0; i < 4; i++) g_kbOn[i] = (g_kbMask >> i) & 1 ? 1.0f : 0.0f;
-    g_kbSw[0] = g_kbOpts.statusTip ? 1.0f : 0.0f;
-    g_kbSw[1] = g_kbOpts.rememberPos ? 1.0f : 0.0f;
-    g_kbSw[2] = g_kbOpts.autoUpdate ? 1.0f : 0.0f;
-    g_kbSeg = (float)g_kbOpts.tipStyle;
-    for (int i = 0; i < MACRO_COUNT; i++) g_kbMac[i] = (g_kbOpts.macros >> i) & 1 ? 1.0f : 0.0f;
-    g_kbMSpd = (float)g_kbOpts.macroSpeed;
-    g_kbInd = (float)g_kbOpts.indicator;
-    for (int i = 0; i < 4; i++) g_kbSl[i] = KbSliderNorm(i, g_kbOpts.*KB_SLIDERS[i].field);
     g_kbDrag = KB_NONE;
-    {
-        unsigned top = 1;
-        for (int i = 0; i < 4; i++) top = std::max(top, (unsigned)g_stats.sent[i]);
-        for (int i = 0; i < 4; i++) g_kbBar[i] = (float)g_stats.sent[i] / (float)top;
-    }
-    g_kbAccPrev = g_kbOpts.accent;
-    g_kbAccT = 1.0f;
-    g_kbRing = KbRingTarget();
     g_kbMsg = firstRun ? KB_FIRST_NOTE : KB_NOTE;
     g_kbMsgKind = KB_MSG_NOTE;
     g_kbHover = g_kbDown = KB_NONE;
     for (float& hot : g_kbHot) hot = 0;
-    g_kbFlash = g_kbErr = g_kbFade = g_kbPress = 0;
-    g_kbClosing = false;
-    g_kbSlide = KbPx(10);
 
     int w = KbPx(KB_CLIENT_W), h = KbPx(KB_CLIENT_H);
     RECT wa;
@@ -4693,8 +4690,7 @@ static void OpenKeybindDialog(bool firstRun) {
         x = std::clamp(g_winX, (int)mi.rcWork.left, std::max((int)mi.rcWork.left, (int)mi.rcWork.right - w));
         y = std::clamp(g_winY, (int)mi.rcWork.top, std::max((int)mi.rcWork.top, (int)mi.rcWork.bottom - h));
     }
-    y += g_kbSlide;
-    g_kbHwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | (g_taskbarHidden ? WS_EX_TOOLWINDOW : 0),
+    g_kbHwnd = CreateWindowExW(g_taskbarHidden ? WS_EX_TOOLWINDOW : 0,
         L"SoruAutoXKeybind", L"MetaSoru", WS_POPUP | WS_MINIMIZEBOX, x, y, w, h, nullptr, nullptr, hi, nullptr);
     if (!g_kbHwnd) return;
 
@@ -4703,17 +4699,14 @@ static void OpenKeybindDialog(bool firstRun) {
     g_kbRound = SUCCEEDED(DwmSetWindowAttribute(g_kbHwnd, KB_DWMWA_CORNER, &corner, sizeof(corner)));
     DwmSetWindowAttribute(g_kbHwnd, KB_DWMWA_BORDER_COLOR, &noBorder, sizeof(noBorder));
 
-    SetLayeredWindowAttributes(g_kbHwnd, 0, 0, LWA_ALPHA);
     if (g_mainHwnd) ShowWindow(g_mainHwnd, SW_HIDE);
-    ShowWindow(g_kbHwnd, SW_SHOW);
+    ShowWindow(g_kbHwnd, SW_SHOWNORMAL);
     SetForegroundWindow(g_kbHwnd);
     UpdateWindow(g_kbHwnd);
-    KbKick(g_kbHwnd);
 }
 
 static void DetectionLoop() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    bool armedPri = false;
     AttachState att = WaitForAttach(true);
     g_robloxPid.store(att.pid);
 
@@ -4771,9 +4764,12 @@ static void DetectionLoop() {
             if (g_mainHwnd) PostMessageW(g_mainHwnd, WM_APP_FIRED, 0, 0);
             return;
         }
-        for (int i = 0; i < MACRO_COUNT; ++i) {
-            if (MACRO_KEYS[i].vk == (DWORD)(unsigned char)mode && g_heldMacros[i].window)
-                StopMacro(g_heldMacros[i], MACRO_KEYS[i].vk);
+        if (g_macroThreadId)
+            PostThreadMessageW(g_macroThreadId, WM_MACRO_HALT, (WPARAM)(DWORD)(unsigned char)mode, 0);
+        else {
+            for (int i = 0; i < MACRO_COUNT; ++i)
+                if (MACRO_KEYS[i].vk == (DWORD)(unsigned char)mode && g_heldMacros[i].window)
+                    StopMacro(g_heldMacros[i], MACRO_KEYS[i].vk);
         }
         SendKeyPress(mode);
         DBG("lo hizo -> " << ModeName(mode) << " (" << how << ")\n");
@@ -4909,10 +4905,6 @@ static void DetectionLoop() {
             || (lastTeleport && (DWORD)(now - lastTeleport) <= match)
             || (lastSoruSound && (DWORD)(now - lastSoruSound) <= match)
             || !pendingProxySounds.empty();
-        if (armed != armedPri) {
-            SetThreadPriority(GetCurrentThread(), armed ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL);
-            armedPri = armed;
-        }
         std::this_thread::sleep_for(std::chrono::milliseconds(armed ? POLL_ARMED_MS : POLL_IDLE_MS));
     }
 }
@@ -4946,6 +4938,8 @@ static void TryApplyUpdate() {
     }
 }
 
+static bool g_startupUpdated = false;
+
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_SYSCOMMAND:
@@ -4957,10 +4951,16 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_OPEN_SETTINGS:
         OpenKeybindDialog(false);
         return 0;
+    case WM_APP_HOOK_READY:
+        if (!wp) SetStatus(L"Keyboard hook failed: the mode key won't work", 2);
+        else if (g_startupUpdated) ShowTip(std::wstring(L"MetaSoru updated\nv") + APP_VERSION, STATUS_TIP_MS * 2);
+        else if (g_keyConfigured && g_opts.statusTip)
+            ShowTip(L"MetaSoru running\n" + KeyName(g_modeVk.load()) + L": " + CycleText(), STATUS_TIP_MS);
+        return 0;
     case WM_APP_TOGGLE_MACROS:
         g_macrosPaused = !g_macrosPaused;
-        StopMacroRepeats();
-        SyncMouseHook();
+        HookRequest(WM_HOOK_STOP);
+        HookRequest(WM_HOOK_SYNC);
         ShowTip(g_macrosPaused ? L"MetaSoru\nMacros paused" : L"MetaSoru\nMacros on", STATUS_TIP_MS);
         if (g_kbHwnd) PostMessageW(g_kbHwnd, WM_APP_REFRESH, 0, 0);
         return 0;
@@ -5010,7 +5010,11 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND:
         if (LOWORD(wp) == IDM_EXIT) DestroyWindow(hwnd);
         else if (LOWORD(wp) == IDM_CHANGE_KEY) OpenKeybindDialog(false);
-        else if (LOWORD(wp) == IDM_UPDATE) StartUpdateCheck(true);
+        else if (LOWORD(wp) == IDM_UPDATE) {
+            if (!g_kbHwnd) OpenKeybindDialog(false);
+            if (g_kbHwnd) PostMessageW(g_kbHwnd, WM_APP_CHECK_UPDATE, 0, 0);
+            else StartUpdateCheck(true);
+        }
         else if (LOWORD(wp) == IDM_ATTR) {
             g_opts.useAttr = !g_opts.useAttr;
             g_useAttrOn.store(g_opts.useAttr);
@@ -5023,7 +5027,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_APP_FIRED:
-        if (g_kbHwnd) PostMessageW(g_kbHwnd, WM_APP_REFRESH, 0, 0);
+        // The visible Stats tab refreshes on its own timer.
         return 0;
     case WM_APP_UPDATE_TIP: {
         std::wstring tip;
@@ -5060,9 +5064,101 @@ static void ReplaceOldInstance() {
     WaitForSingleObject(mutex, 3000);
 }
 
+static void MacroBegin(int index, HWND window) {
+    if (index < 0 || index >= MACRO_COUNT || !g_macroSwallow[index].load()) return;
+    HeldMacro& state = g_heldMacros[index];
+    if (state.held) return;
+    const DWORD vk = MACRO_KEYS[index].vk;
+    state = {};
+    state.held = true;
+    state.take = true;
+    state.window = window;
+    if (!SendMacroStep(state, vk)) {
+        state = {};
+        g_macroSwallow[index].store(0);
+        return;
+    }
+    ScheduleMacroTick(state.nextEdge);
+}
+static void MacroEnd(int index) {
+    if (index < 0 || index >= MACRO_COUNT) return;
+    StopMacro(g_heldMacros[index], MACRO_KEYS[index].vk);
+    g_heldMacros[index] = {};
+}
+static void MacroHaltVk(DWORD vk) {
+    for (int i = 0; i < MACRO_COUNT; ++i) {
+        if (MACRO_KEYS[i].vk != vk) continue;
+        g_macroSwallow[i].store(0);
+        MacroEnd(i);
+    }
+}
+static DWORD WINAPI MacroThreadProc(LPVOID) {
+    g_macroThreadId = GetCurrentThreadId();
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    MSG warm{};
+    PeekMessageW(&warm, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+    g_macroTimer = CreateMacroTimer();
+    if (g_macroReady) SetEvent(g_macroReady);
+    for (;;) {
+        DWORD r = MsgWaitForMultipleObjectsEx(g_macroTimer ? 1 : 0, g_macroTimer ? &g_macroTimer : nullptr,
+            INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (g_macroTimer && r == WAIT_OBJECT_0) TickMacros();
+        MSG msg;
+        bool quit = false;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) { quit = true; break; }
+            if (msg.message == WM_MACRO_DOWN) MacroBegin((int)msg.wParam, (HWND)msg.lParam);
+            else if (msg.message == WM_MACRO_UP) MacroEnd((int)msg.wParam);
+            else if (msg.message == WM_MACRO_HALT) MacroHaltVk((DWORD)msg.wParam);
+            else if (msg.message == WM_HOOK_STOP) StopMacroRepeats();
+            else {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if (quit) break;
+    }
+    StopMacroRepeats();
+    if (g_macroTimer) { CloseHandle(g_macroTimer); g_macroTimer = nullptr; }
+    return 0;
+}
+
+static DWORD WINAPI HookThreadProc(LPVOID) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    MSG warm{};
+    PeekMessageW(&warm, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+    g_hookThreadId.store(GetCurrentThreadId());
+    g_macroReady = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_macroThread = CreateThread(nullptr, 0, MacroThreadProc, nullptr, 0, nullptr);
+    if (g_macroThread) WaitForSingleObject(g_macroReady, 5000);
+    g_macroAsync.store(g_macroThreadId != 0);
+    HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHook, g_hookInst, 0);
+    PostMessageW(g_mainHwnd, WM_APP_HOOK_READY, hook != nullptr, 0);
+    SyncMouseHook();
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_HOOK_SYNC) SyncMouseHook();
+        else {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    g_macroAsync.store(false);
+    if (g_macroThreadId) PostThreadMessageW(g_macroThreadId, WM_QUIT, 0, 0);
+    if (g_macroThread) {
+        WaitForSingleObject(g_macroThread, 3000);
+        CloseHandle(g_macroThread);
+        g_macroThread = nullptr;
+    }
+    if (g_macroReady) { CloseHandle(g_macroReady); g_macroReady = nullptr; }
+    if (hook) UnhookWindowsHookEx(hook);
+    if (g_mouseHook) { UnhookWindowsHookEx(g_mouseHook); g_mouseHook = nullptr; }
+    return 0;
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     if (cmdLine && wcsstr(cmdLine, L"--macro-self-test")) ExitProcess((UINT)RunMacroSelfTest());
-    const bool justUpdated = cmdLine && wcsstr(cmdLine, L"--updated") != nullptr;
+    g_startupUpdated = cmdLine && wcsstr(cmdLine, L"--updated") != nullptr;
     SetProcessDPIAware();
     ReplaceOldInstance();
 
@@ -5093,10 +5189,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
         SyncTaskbar();
     }
 
-    g_taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
-    InitTooltip();
-    AddTrayIcon();
-
     g_keyConfigured = LoadSettings();
     if (!g_mode.load()) {
         unsigned mask = g_modeMask.load();
@@ -5104,44 +5196,31 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
             if ((mask >> i) & 1) { g_mode.store(MODE_LETTERS[i]); break; }
     }
     ResetStats();
-    UpdateTray(NIM_MODIFY);
+    OpenKeybindDialog(!g_keyConfigured);
+
+    g_taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
+    InitTooltip();
+    AddTrayIcon();
     IndicatorSet(g_opts.indicator, g_mode.load(), g_opts.accent);
     if (g_modeVk.load() == VK_CAPITAL) ForceCapsLockOff();
     g_soruScan = MapVirtualKeyW(SORU_VK, MAPVK_VK_TO_VSC);
     g_hookInst = hInst;
-    g_macroTimer = CreateMacroTimer();
-    HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHook, hInst, 0);
-    SyncMouseHook();
-    if (!hook) {
-        DWORD err = GetLastError();
-        SetStatus(L"Keyboard hook failed (error " + std::to_wstring(err) + L"): the mode key won't work", 2);
-    } else if (justUpdated) {
-        ShowTip(std::wstring(L"MetaSoru updated\nv") + APP_VERSION, STATUS_TIP_MS * 2);
-    } else if (g_keyConfigured && g_opts.statusTip) {
-        ShowTip(L"MetaSoru running\n" + KeyName(g_modeVk.load()) + L": " + CycleText(), STATUS_TIP_MS);
-    }
+    HANDLE hookThread = CreateThread(nullptr, 0, HookThreadProc, nullptr, 0, nullptr);
+    if (!hookThread) PostMessageW(g_mainHwnd, WM_APP_HOOK_READY, FALSE, 0);
 
     std::thread(DetectionLoop).detach();
-    // auto-update removed
+    std::thread(UpdateLoop).detach();
 
-    if (hook && !g_keyConfigured) OpenKeybindDialog(true);
-
-    // One thread services the hooks, the UI and the macro timer, so macro state never races.
-    for (bool quit = false; !quit;) {
-        DWORD r = MsgWaitForMultipleObjectsEx(g_macroTimer ? 1 : 0, g_macroTimer ? &g_macroTimer : nullptr,
-            INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        if (g_macroTimer && r == WAIT_OBJECT_0) TickMacros();
-        MSG msg;
-        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            if (msg.message == WM_QUIT) { quit = true; break; }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
 
-    StopMacroRepeats();
-    if (hook) UnhookWindowsHookEx(hook);
-    if (g_mouseHook) { UnhookWindowsHookEx(g_mouseHook); g_mouseHook = nullptr; }
-    if (g_macroTimer) CloseHandle(g_macroTimer);
+    if (const DWORD id = g_hookThreadId.load()) PostThreadMessageW(id, WM_QUIT, 0, 0);
+    if (hookThread) {
+        WaitForSingleObject(hookThread, 3000);
+        CloseHandle(hookThread);
+    }
     ExitProcess(0);
 }
