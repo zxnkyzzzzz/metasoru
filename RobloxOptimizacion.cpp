@@ -888,9 +888,9 @@ static bool HttpGetTextBounded(const std::wstring& host, const std::wstring& pat
 
 constexpr const wchar_t* APP_VERSION = L"1.0.0";
 constexpr const wchar_t* UPDATE_API_HOST = L"api.github.com";
-constexpr const wchar_t* UPDATE_API_PATH = L"/repos/zurxxot/ahk-fix/releases/latest";
-constexpr const char* UPDATE_URL_PREFIX = "https://github.com/zurxxot/ahk-fix/releases/download/";
-constexpr const char* UPDATE_ASSET = "meow.exe";
+constexpr const wchar_t* UPDATE_API_PATH = L"/repos/zxnkyzzzzz/metasoru/releases/latest";
+constexpr const char* UPDATE_URL_PREFIX = "https://github.com/zxnkyzzzzz/metasoru/releases/download/";
+constexpr const char* UPDATE_ASSET = "MetaSoru.exe";
 constexpr ULONGLONG UPDATE_CHECK_EVERY_MS = 6ULL * 60 * 60 * 1000;
 constexpr uint64_t UPDATE_MIN_BYTES = 100 * 1024;
 constexpr uint64_t UPDATE_MAX_BYTES = 64ULL * 1024 * 1024;
