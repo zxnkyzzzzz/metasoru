@@ -143,6 +143,7 @@ constexpr Range RANGE_R_MS     = { 200, 2000, 50, (int)R_WINDOW_MS };
 constexpr Range RANGE_MATCH_MS = { 100, 1500, 50, (int)SORU_MATCH_WINDOW_MS };
 constexpr Range RANGE_COOL_MS  = { 100, 1500, 50, (int)TRIGGER_COOLDOWN_MS };
 constexpr Range RANGE_FX_MS    = { 0, 200, 5, 15 };
+constexpr Range RANGE_SANG_MS  = { 18, 100, 1, 18 };
 struct MacroKey { DWORD vk; const wchar_t* label; };
 constexpr MacroKey MACRO_KEYS[] = {
     { 'Z', L"Z" }, { 'X', L"X" }, { 'C', L"C" }, { 'V', L"V" },
@@ -188,6 +189,7 @@ struct Opts {
     bool fxEnabled = true;
     bool sangEnabled = true;
     int fxDelayMs = RANGE_FX_MS.def;
+    int sangDelayMs = RANGE_SANG_MS.def;
 };
 static Opts g_opts;
 static int g_winX = INT_MIN, g_winY = INT_MIN;
@@ -323,6 +325,7 @@ static std::atomic<unsigned> g_repeatMask{ 0 };
 static std::atomic<bool> g_stopRepeatsOnSwitch{ true };
 static std::atomic<int> g_repeatSpeed{ MACRO_PACED };
 static std::atomic<int> g_fxDelayMs{ RANGE_FX_MS.def };
+static std::atomic<int> g_sangDelayMs{ RANGE_SANG_MS.def };
 static std::atomic<bool> g_profilePromptOpen{ false };
 static std::mutex g_statusMutex;
 static std::wstring g_status = L"Waiting for Roblox";
@@ -965,7 +968,7 @@ static bool HttpGetTextBounded(const std::wstring& host, const std::wstring& pat
     return result.first;
 }
 
-constexpr const wchar_t* APP_VERSION = L"1.0.12";
+constexpr const wchar_t* APP_VERSION = L"1.0.13";
 constexpr const wchar_t* UPDATE_API_HOST = L"api.github.com";
 constexpr const wchar_t* UPDATE_API_PATH = L"/repos/zxnkyzzzzz/metasoru/releases/latest";
 constexpr const char* UPDATE_URL_PREFIX = "https://github.com/zxnkyzzzzz/metasoru/releases/download/";
@@ -1530,7 +1533,7 @@ static std::string SerializeSettings(DWORD vk, unsigned mask, const Opts& o, con
         "\nSangKey=" + std::to_string(o.sangKey) +
         "\nFxEnabled=" + (o.fxEnabled ? "1" : "0") +
         "\nSangEnabled=" + (o.sangEnabled ? "1" : "0") +
-        "\nFxDelay=" + std::to_string(o.fxDelayMs) + "\n";
+        "\nFxDelay=" + std::to_string(o.fxDelayMs) + "\nSangDelay=" + std::to_string(o.sangDelayMs) + "\n";
     for (int i = 0; i < MACRO_COUNT; ++i)
         s += "RepeatKey" + std::to_string(i) + "=" + std::to_string(o.repeatKeys[i]) + "\n";
     if (o.rememberPos && g_winX != INT_MIN && g_winY != INT_MIN)
@@ -1553,7 +1556,7 @@ static bool OptsEqual(const Opts& a, const Opts& b) {
            a.stopRepeatsOnSwitch == b.stopRepeatsOnSwitch &&
            a.macroTogglePopup == b.macroTogglePopup && a.macroToggleSound == b.macroToggleSound &&
            a.repeatKeys == b.repeatKeys &&
-           a.fxDelayMs == b.fxDelayMs && a.macroConfig == b.macroConfig;
+           a.fxDelayMs == b.fxDelayMs && a.sangDelayMs == b.sangDelayMs && a.macroConfig == b.macroConfig;
 }
 static bool ParseInt(const std::string& body, const char* key, long& v) {
     size_t p = body.find(key);
@@ -1638,6 +1641,7 @@ static bool ParseSettings(const std::string& body, DWORD& vk, unsigned& mask, ch
             o.repeatKeys[i] = (DWORD)v;
     }
     o.fxDelayMs = ParseRanged(body, "\nFxDelay=", RANGE_FX_MS);
+    o.sangDelayMs = ParseRanged(body, "\nSangDelay=", RANGE_SANG_MS);
     if (ParseInt(body, "\nMacroConfigIndex=", v) && v >= 0 && v < MAX_MACRO_CONFIGS) o.macroConfig = (int)v;
     o.tipMs = ParseRanged(body, "TipMs=", RANGE_TIP_MS);
     o.rWindowMs = ParseRanged(body, "RWindow=", RANGE_R_MS);
@@ -1666,6 +1670,7 @@ static void SyncTiming(const Opts& o) {
     g_stopRepeatsOnSwitch.store(o.stopRepeatsOnSwitch);
     g_repeatSpeed.store(o.macroSpeed);
     g_fxDelayMs.store(o.fxDelayMs);
+    g_sangDelayMs.store(o.sangDelayMs);
     g_useAttrOn.store(o.useAttr);
 }
 static bool LoadSettings() {
@@ -2900,13 +2905,13 @@ constexpr UINT WM_MACRO_HALT = WM_APP + 42;
 constexpr UINT WM_MACRO_FX = WM_APP + 43;
 constexpr UINT WM_MACRO_SANG = WM_APP + 44;
 constexpr DWORD SHORTCUT_RELEASED = 0x80000000u;
-constexpr std::chrono::milliseconds SANG_HOLD{ 28 }, SANG_GAP{ 18 };
+constexpr std::chrono::milliseconds SANG_HOLD{ 28 }, SANG_GAP{ RANGE_SANG_MS.def };
 enum class SangEdge { Press, Release, Tap };
-struct SangStep { DWORD vk; SangEdge edge; std::chrono::milliseconds delay; };
+struct SangStep { DWORD vk; SangEdge edge; std::chrono::milliseconds delay; bool useHandoffDelay = false; };
 constexpr SangStep SANG_STEPS[] = {
     { VK_LBUTTON, SangEdge::Press, SANG_HOLD }, { VK_LBUTTON, SangEdge::Release, SANG_GAP },
-    { VK_LBUTTON, SangEdge::Press, SANG_HOLD }, { VK_LBUTTON, SangEdge::Release, SANG_GAP },
-    { '1', SangEdge::Tap, SANG_GAP },
+    { VK_LBUTTON, SangEdge::Press, SANG_HOLD }, { VK_LBUTTON, SangEdge::Release, SANG_GAP, true },
+    { '1', SangEdge::Tap, SANG_GAP, true },
     { 'C', SangEdge::Press, SANG_HOLD }, { 'C', SangEdge::Release, SANG_GAP },
     { 'C', SangEdge::Press, SANG_HOLD }, { 'C', SangEdge::Release, {} },
 };
@@ -2915,6 +2920,7 @@ struct SangRun {
     DWORD trigger = 0, held = 0;
     size_t index = 0;
     MacroClock::time_point next{};
+    std::chrono::milliseconds handoffDelay{ RANGE_SANG_MS.def };
 };
 static SangRun g_sang;
 static HWND g_fxWindow = nullptr;
@@ -3165,13 +3171,14 @@ static void AdvanceSang(HWND foreground, bool modifiers, MacroClock::time_point 
         g_sang.held = up ? 0 : step.vk;
     }
     if (++g_sang.index == _countof(SANG_STEPS)) g_sang = {};
-    else g_sang.next = MacroClock::now() + step.delay;
+    else g_sang.next = MacroClock::now() + (step.useHandoffDelay ? g_sang.handoffDelay : step.delay);
 }
 static void StartSang(DWORD trigger, HWND target) {
     if (g_sang.window || !g_macroTimer || !g_sangEnabled.load() || trigger != g_sangVk.load() ||
         SequenceModifiersDown() ||
         ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState('C')) & 0x8000)) return;
     g_sang = { target, trigger };
+    g_sang.handoffDelay = std::chrono::milliseconds(std::clamp(g_sangDelayMs.load(), RANGE_SANG_MS.lo, RANGE_SANG_MS.hi));
     AdvanceSang(MacroForeground(), MacroModifiersDown(), MacroClock::now());
     ScheduleNextMacroTick();
 }
@@ -3750,7 +3757,7 @@ enum {
     KB_REPEAT_0, KB_REPEAT_LAST = KB_REPEAT_0 + MACRO_COUNT - 1,
     KB_STOP_REPEATS_ON_SWITCH,
     KB_MSPD_0, KB_MSPD_1, KB_MSPD_2, KB_MKEY, KB_PAUSE_POPUP, KB_PAUSE_SOUND,
-    KB_FXKEY, KB_FXWAIT, KB_SANGKEY, KB_FX_SWITCH, KB_SANG_SWITCH,
+    KB_FXKEY, KB_FXWAIT, KB_SANGKEY, KB_SANGWAIT, KB_FX_SWITCH, KB_SANG_SWITCH,
     KB_PROFILE_PICK, KB_PROFILE_CREATE, KB_PROFILE_SAVE, KB_PROFILE_DELETE,
     KB_CAPTURE_LEFT, KB_CAPTURE_CLEAR,
     KB_NELEM
@@ -3875,8 +3882,10 @@ static int KbShortcutPanelWidth() { return (KbContentW() - 24) / 3; }
 static int KbSangPanelLeft() { return KbContentR() - KbShortcutPanelWidth(); }
 static int KbFxPanelRight() { return KbSangPanelLeft() - 12; }
 static int KbFxPanelLeft() { return KbFxPanelRight() - KbShortcutPanelWidth(); }
-static RECT KbFxWaitTrack() {
-    return { KbPx(KbFxPanelLeft() + 16), KbPx(344), KbPx(KbFxPanelRight() - 16), KbPx(350) };
+static RECT KbMacroWaitTrack(int id) {
+    const int left = id == KB_FXWAIT ? KbFxPanelLeft() : KbSangPanelLeft();
+    const int right = id == KB_FXWAIT ? KbFxPanelRight() : KbContentR();
+    return { KbPx(left + 16), KbPx(344), KbPx(right - 16), KbPx(350) };
 }
 static RECT KbMSpdRect(int i) {
     constexpr int widthGap = 8;
@@ -3977,8 +3986,8 @@ static RECT KbRect(int id) {
     case KB_SANGKEY:      return { KbPx(KbContentR() - 110), KbPx(315), KbPx(KbContentR() - 12), KbPx(337) };
     case KB_FX_SWITCH:   return { KbPx(KbFxPanelRight() - 64), KbPx(291), KbPx(KbFxPanelRight() - 12), KbPx(312) };
     case KB_SANG_SWITCH: return { KbPx(KbContentR() - 64), KbPx(291), KbPx(KbContentR() - 12), KbPx(312) };
-    case KB_FXWAIT: {
-        RECT t = KbFxWaitTrack();
+    case KB_FXWAIT: case KB_SANGWAIT: {
+        RECT t = KbMacroWaitTrack(id);
         return { t.left, t.top - KbPx(6), t.right, t.bottom + KbPx(7) };
     }
     case KB_MKEY:         return { KbPx(KbContentX() + 16), KbPx(KB_MACRO_CONTROL_TOP),
@@ -4178,6 +4187,7 @@ static bool KbTabDirty(int tab) {
                    g_kbOpts.repeatKeys != g_opts.repeatKeys ||
                    g_kbOpts.macroToggleKey != g_opts.macroToggleKey || g_kbOpts.macroConfig != g_opts.macroConfig ||
                    g_kbOpts.fxKey != g_opts.fxKey || g_kbOpts.fxDelayMs != g_opts.fxDelayMs || g_kbOpts.sangKey != g_opts.sangKey ||
+                   g_kbOpts.sangDelayMs != g_opts.sangDelayMs ||
                    g_kbOpts.fxEnabled != g_opts.fxEnabled || g_kbOpts.sangEnabled != g_opts.sangEnabled;
     case 1: return g_kbOpts.tipStyle != g_opts.tipStyle || g_kbOpts.tipMs != g_opts.tipMs || g_kbOpts.indicator != g_opts.indicator;
     case 2: return g_kbOpts.rWindowMs != g_opts.rWindowMs || g_kbOpts.matchMs != g_opts.matchMs || g_kbOpts.cooldownMs != g_opts.cooldownMs;
@@ -4895,10 +4905,12 @@ static void KbPaint(HWND hwnd) {
             }
             KbFlagShape(g, KB_STOP_REPEATS_ON_SWITCH, g_kbOpts.stopRepeatsOnSwitch, acc);
             KbSegmentedShapes(g, MACRO_SPEED_COUNT, KbMSpdRect, g_kbOpts.macroSpeed, KB_MSPD_0, acc, accHi);
-            {
-                RECT t = KbFxWaitTrack();
-                float span = (float)(RANGE_FX_MS.hi - RANGE_FX_MS.lo);
-                float p = (float)(g_kbOpts.fxDelayMs - RANGE_FX_MS.lo) / span;
+            for (const int id : {KB_FXWAIT, KB_SANGWAIT}) {
+                const bool fx = id == KB_FXWAIT;
+                const auto& range = fx ? RANGE_FX_MS : RANGE_SANG_MS;
+                const int delay = fx ? g_kbOpts.fxDelayMs : g_kbOpts.sangDelayMs;
+                RECT t = KbMacroWaitTrack(id);
+                float p = (float)(delay - range.lo) / (range.hi - range.lo);
                 float x = t.left + (t.right - t.left) * p;
                 float cy = (t.top + t.bottom) / 2.0f;
                 KbFillRound(g, t, (float)KbPx(3), RGB(255, 255, 255), 26);
@@ -5123,7 +5135,8 @@ static void KbPaint(HWND hwnd) {
         const RECT sangKey = KbRect(KB_SANGKEY), sangSwitch = KbRect(KB_SANG_SWITCH);
         KbText(dc, L"Desync Sang C", { sangLeft, sangSwitch.top, sangSwitch.left - KbPx(8), sangSwitch.bottom }, g_kbFontBtn,
             KB_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        KbText(dc, L"M1 \u00d72, 1, C \u00d72", { sangLeft, sangKey.top, sangKey.left - KbPx(8), sangKey.bottom },
+        const std::wstring sangWait = L"M1 \u2192 1 \u2192 C  \u00b7  " + std::to_wstring(g_kbOpts.sangDelayMs) + L" ms";
+        KbText(dc, sangWait, { sangLeft, sangKey.top, sangKey.left - KbPx(4), sangKey.bottom },
             g_kbFontTiny, KB_TEXT_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         KbText(dc, capSang ? std::wstring(L"Recording") : (g_kbOpts.sangKey ? ShortcutName(g_kbOpts.sangKey) : L"Bind key"),
             sangKey, g_kbFontTiny, capSang ? accHi : KbMix(KB_TEXT_DIM, KB_TEXT, g_kbHot[KB_SANGKEY]), DT_CENTER);
@@ -5489,13 +5502,16 @@ static void KbSetAccent(HWND hwnd, int i) {
     KbRepaint(hwnd);
 }
 static void KbDragTo(HWND hwnd, int x) {
-    if (g_kbDrag == KB_FXWAIT) {
-        RECT t = KbFxWaitTrack();
+    if (g_kbDrag == KB_FXWAIT || g_kbDrag == KB_SANGWAIT) {
+        const bool fx = g_kbDrag == KB_FXWAIT;
+        const auto& range = fx ? RANGE_FX_MS : RANGE_SANG_MS;
+        int& current = fx ? g_kbOpts.fxDelayMs : g_kbOpts.sangDelayMs;
+        RECT t = KbMacroWaitTrack(g_kbDrag);
         float n = (float)(x - t.left) / (float)std::max(1L, t.right - t.left);
-        int steps = (RANGE_FX_MS.hi - RANGE_FX_MS.lo) / RANGE_FX_MS.step;
-        int v = RANGE_FX_MS.lo + (int)floorf(std::clamp(n, 0.0f, 1.0f) * steps + 0.5f) * RANGE_FX_MS.step;
-        if (v == g_kbOpts.fxDelayMs) return;
-        g_kbOpts.fxDelayMs = v;
+        int steps = (range.hi - range.lo) / range.step;
+        int v = range.lo + (int)floorf(std::clamp(n, 0.0f, 1.0f) * steps + 0.5f) * range.step;
+        if (v == current) return;
+        current = v;
         KbRefreshMsg();
         KbRepaint(hwnd);
         return;
@@ -5654,7 +5670,7 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             KbCaptureEdge(hwnd, VK_LBUTTON, false);
             return 0;
         }
-        if (hit == KB_FXWAIT || KbSliderIdx(hit) >= 0) {
+        if (hit == KB_FXWAIT || hit == KB_SANGWAIT || KbSliderIdx(hit) >= 0) {
             g_kbDrag = hit;
             SetCapture(hwnd);
             KbDragTo(hwnd, (int)(short)LOWORD(lp));
