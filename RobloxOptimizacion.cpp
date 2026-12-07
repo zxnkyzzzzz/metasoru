@@ -158,6 +158,13 @@ constexpr std::array<DWORD, MACRO_COUNT> DefaultRepeatKeys() {
     return keys;
 }
 enum MacroSpeed { MACRO_PACED, MACRO_FAST, MACRO_SUPER_FAST, MACRO_SPEED_COUNT };
+constexpr std::array<int, MACRO_SPEED_COUNT> MACRO_PRESET_MS{34, 14, 12};
+constexpr Range RANGE_REPEAT_MS{MACRO_PRESET_MS[MACRO_SUPER_FAST], 100, 1, MACRO_PRESET_MS[MACRO_PACED]};
+static int MacroPreset(int delayMs) {
+    for (int i = 0; i < MACRO_SPEED_COUNT; ++i)
+        if (MACRO_PRESET_MS[i] == delayMs) return i;
+    return -1;
+}
 constexpr unsigned REPEAT_INDEX_BITS = 8;
 constexpr UINT_PTR REPEAT_INDEX_MASK = (1u << REPEAT_INDEX_BITS) - 1;
 
@@ -178,7 +185,7 @@ struct Opts {
     DWORD hideKey = 0;
     unsigned macros = 0;
     std::array<DWORD, MACRO_COUNT> repeatKeys = DefaultRepeatKeys();
-    int macroSpeed = MACRO_PACED;
+    int repeatDelayMs = RANGE_REPEAT_MS.def;
     bool stopRepeatsOnSwitch = true;
     int macroConfig = -1;
     DWORD macroToggleKey = 0;
@@ -323,7 +330,7 @@ static std::atomic<bool> g_fxEnabled{ true }, g_sangEnabled{ true };
 static std::atomic<DWORD> g_repeatKeys[MACRO_COUNT];
 static std::atomic<unsigned> g_repeatMask{ 0 };
 static std::atomic<bool> g_stopRepeatsOnSwitch{ true };
-static std::atomic<int> g_repeatSpeed{ MACRO_PACED };
+static std::atomic<int> g_repeatDelayMs{ RANGE_REPEAT_MS.def };
 static std::atomic<int> g_fxDelayMs{ RANGE_FX_MS.def };
 static std::atomic<int> g_sangDelayMs{ RANGE_SANG_MS.def };
 static std::atomic<bool> g_profilePromptOpen{ false };
@@ -968,7 +975,7 @@ static bool HttpGetTextBounded(const std::wstring& host, const std::wstring& pat
     return result.first;
 }
 
-constexpr const wchar_t* APP_VERSION = L"1.0.13";
+constexpr const wchar_t* APP_VERSION = L"1.0.14";
 constexpr const wchar_t* UPDATE_API_HOST = L"api.github.com";
 constexpr const wchar_t* UPDATE_API_PATH = L"/repos/zxnkyzzzzz/metasoru/releases/latest";
 constexpr const char* UPDATE_URL_PREFIX = "https://github.com/zxnkyzzzzz/metasoru/releases/download/";
@@ -1460,8 +1467,11 @@ static std::wstring SettingsPath() {
 struct MacroConfig {
     std::wstring name;
     unsigned macros;
-    int speed;
+    int repeatDelayMs;
 };
+static bool MatchesMacroConfig(const Opts& opts, const MacroConfig& config) {
+    return opts.macros == config.macros && opts.repeatDelayMs == config.repeatDelayMs;
+}
 constexpr int MAX_MACRO_CONFIGS = 64;
 constexpr int MAX_MACRO_CONFIG_NAME = 40;
 static std::vector<MacroConfig> g_macroConfigs;
@@ -1506,7 +1516,13 @@ static std::vector<MacroConfig> ParseMacroConfigs(const std::string& body) {
         auto name = MacroNameFromUtf8(entry["name"].get_ref<const std::string&>());
         const auto macros = entry["macros"].get<uint64_t>(), speed = entry["speed"].get<uint64_t>();
         if (!IsMacroConfigName(name) || FindMacroConfig(result, name) >= 0 || macros > ALL_MACROS || speed >= MACRO_SPEED_COUNT) return {};
-        result.push_back({ std::move(name), (unsigned)macros, (int)speed });
+        int delayMs = MACRO_PRESET_MS[(size_t)speed];
+        const auto delay = entry.find("repeatDelayMs");
+        if (delay != entry.end() && delay->is_number_unsigned()) {
+            const auto ms = delay->get<uint64_t>();
+            if (ms >= RANGE_REPEAT_MS.lo && ms <= RANGE_REPEAT_MS.hi) delayMs = (int)ms;
+        }
+        result.push_back({ std::move(name), (unsigned)macros, delayMs });
     }
     return result;
 }
@@ -1524,7 +1540,8 @@ static std::string SerializeSettings(DWORD vk, unsigned mask, const Opts& o, con
         "\nStatusTip=" + (o.statusTip ? "1" : "0") + "\nRememberPos=" + (o.rememberPos ? "1" : "0") +
         "\nAutoUpdate=" + (o.autoUpdate ? "1" : "0") + "\nAccent=" + std::to_string(o.accent) + "\nAccentN=7" +
         "\nUseAttr=" + (o.useAttr ? "1" : "0") + "\nHideKey=" + std::to_string(o.hideKey) +
-        "\nMacros=" + std::to_string(o.macros) + "\nMacroSpeed=" + std::to_string(o.macroSpeed) +
+        "\nMacros=" + std::to_string(o.macros) + "\nMacroSpeed=" + std::to_string(std::max(0, MacroPreset(o.repeatDelayMs))) +
+        "\nRepeatDelayMs=" + std::to_string(o.repeatDelayMs) +
         "\nStopRepeatsOnSwitch=" + (o.stopRepeatsOnSwitch ? "1" : "0") +
         "\nMacroToggleKey=" + std::to_string(o.macroToggleKey) +
         "\nMacroTogglePopup=" + (o.macroTogglePopup ? "1" : "0") +
@@ -1541,7 +1558,8 @@ static std::string SerializeSettings(DWORD vk, unsigned mask, const Opts& o, con
     if (!configs.empty()) {
         json profiles = json::array();
         for (const auto& config : configs)
-            profiles.push_back({ {"name", MacroNameToUtf8(config.name)}, {"macros", config.macros}, {"speed", config.speed} });
+            profiles.push_back({ {"name", MacroNameToUtf8(config.name)}, {"macros", config.macros},
+                {"speed", std::max(0, MacroPreset(config.repeatDelayMs))}, {"repeatDelayMs", config.repeatDelayMs} });
         s += "MacroConfigIndex=" + std::to_string(o.macroConfig) + "\nMacroProfiles=" + profiles.dump() + "\n";
     }
     return s;
@@ -1551,7 +1569,7 @@ static bool OptsEqual(const Opts& a, const Opts& b) {
            a.matchMs == b.matchMs && a.cooldownMs == b.cooldownMs && a.statusTip == b.statusTip &&
            a.rememberPos == b.rememberPos && a.autoUpdate == b.autoUpdate && a.accent == b.accent && a.useAttr == b.useAttr && a.hideKey == b.hideKey &&
            a.modeSwitchEnabled == b.modeSwitchEnabled && a.includeOff == b.includeOff &&
-           a.macros == b.macros && a.macroSpeed == b.macroSpeed && a.macroToggleKey == b.macroToggleKey && a.fxKey == b.fxKey && a.sangKey == b.sangKey &&
+           a.macros == b.macros && a.repeatDelayMs == b.repeatDelayMs && a.macroToggleKey == b.macroToggleKey && a.fxKey == b.fxKey && a.sangKey == b.sangKey &&
            a.fxEnabled == b.fxEnabled && a.sangEnabled == b.sangEnabled &&
            a.stopRepeatsOnSwitch == b.stopRepeatsOnSwitch &&
            a.macroTogglePopup == b.macroTogglePopup && a.macroToggleSound == b.macroToggleSound &&
@@ -1623,7 +1641,8 @@ static bool ParseSettings(const std::string& body, DWORD& vk, unsigned& mask, ch
         if (v < ACCENT_COUNT) o.accent = (int)v;
     }
     if (ParseInt(body, "Macros=", v) && v >= 0 && v <= (long)ALL_MACROS) o.macros = (unsigned)v;
-    if (ParseInt(body, "MacroSpeed=", v) && v >= MACRO_PACED && v < MACRO_SPEED_COUNT) o.macroSpeed = (int)v;
+    if (ParseInt(body, "MacroSpeed=", v) && v >= MACRO_PACED && v < MACRO_SPEED_COUNT) o.repeatDelayMs = MACRO_PRESET_MS[v];
+    if (ParseInt(body, "\nRepeatDelayMs=", v) && v >= RANGE_REPEAT_MS.lo && v <= RANGE_REPEAT_MS.hi) o.repeatDelayMs = (int)v;
     const auto readKey = [&](const char* name, DWORD& slot) {
         long value = 0;
         if (!ParseInt(body, name, value) || value <= 0) return;
@@ -1668,7 +1687,7 @@ static void SyncTiming(const Opts& o) {
     for (int i = 0; i < MACRO_COUNT; ++i) g_repeatKeys[i].store(o.repeatKeys[i]);
     g_repeatMask.store(o.macros);
     g_stopRepeatsOnSwitch.store(o.stopRepeatsOnSwitch);
-    g_repeatSpeed.store(o.macroSpeed);
+    g_repeatDelayMs.store(o.repeatDelayMs);
     g_fxDelayMs.store(o.fxDelayMs);
     g_sangDelayMs.store(o.sangDelayMs);
     g_useAttrOn.store(o.useAttr);
@@ -1684,8 +1703,7 @@ static bool LoadSettings() {
     if (!ParseSettings(values, vk, mask, mode, o)) return false;
     g_macroConfigs = ParseMacroConfigs(body);
     if (o.macroConfig >= (int)g_macroConfigs.size()) o.macroConfig = -1;
-    if (o.macroConfig >= 0 && (o.macros != g_macroConfigs[o.macroConfig].macros ||
-        o.macroSpeed != g_macroConfigs[o.macroConfig].speed)) o.macroConfig = -1;
+    if (o.macroConfig >= 0 && !MatchesMacroConfig(o, g_macroConfigs[o.macroConfig])) o.macroConfig = -1;
     g_modeVk.store(vk);
     g_modeMask.store(mask);
     if (mode && ModeEnabled(mode, mask)) g_mode.store(mode);
@@ -2870,13 +2888,7 @@ static DWORD g_soruScan = 0;
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
 using MacroClock = std::chrono::steady_clock;
-constexpr std::chrono::milliseconds MACRO_PRESS_TIME{ 20 };
-constexpr std::chrono::milliseconds MACRO_RELEASE_TIME{ 14 };
-constexpr std::chrono::milliseconds MACRO_FAST_PRESS_TIME{ 8 };
-constexpr std::chrono::milliseconds MACRO_FAST_RELEASE_TIME{ 6 };
-constexpr std::chrono::milliseconds MACRO_BURST_GAP{ 16 };
 constexpr ULONG_PTR MACRO_INPUT_TAG = 0x4D534D43;
-constexpr int MACRO_BURST_TAPS = 3;
 
 // Repeat macros use a down+up pair in one SendInput for each tap,
 // and only the key the player chose to macro is swallowed. Every other key is
@@ -3007,11 +3019,6 @@ static INPUT MacroInput(DWORD vk, bool release) {
     }
     return input;
 }
-static std::chrono::milliseconds MacroGap(int speed) {
-    if (speed == MACRO_SUPER_FAST) return MACRO_BURST_GAP;
-    if (speed == MACRO_FAST) return MACRO_FAST_PRESS_TIME + MACRO_FAST_RELEASE_TIME;
-    return MACRO_PRESS_TIME + MACRO_RELEASE_TIME;
-}
 static void ReleaseMacroKey(DWORD vk) {
     INPUT up = MacroInput(vk, true);
     MacroSend(1, &up);
@@ -3051,23 +3058,14 @@ static bool SendMacroStep(HeldMacro& state, DWORD vk) {
         StopMacro(state, vk);
         return false;
     }
-    const int speed = g_macroAsync.load(std::memory_order_relaxed) ? g_repeatSpeed.load() : g_opts.macroSpeed;
-    const int taps = speed == MACRO_SUPER_FAST ? MACRO_BURST_TAPS : 1;
-    INPUT inputs[MACRO_BURST_TAPS * 2];
-    for (int k = 0; k < taps; ++k) {
-        inputs[k * 2] = MacroInput(vk, false);
-        inputs[k * 2 + 1] = MacroInput(vk, true);
-    }
-    const UINT need = (UINT)(taps * 2);
-    const UINT sent = MacroSend(need, inputs);
-    if (sent != need) {
-        if (sent % 2 == 1) ReleaseMacroKey(vk);
-        state.down = false;
+    if (!SendMacroTap(vk)) {
         StopMacro(state, vk);
         return false;
     }
     state.down = false;
-    state.nextEdge = MacroClock::now() + MacroGap(speed);
+    const int delayMs = g_macroAsync.load(std::memory_order_relaxed) ? g_repeatDelayMs.load() : g_opts.repeatDelayMs;
+    // Measure from this tap so a late timer never sends a burst to catch up.
+    state.nextEdge = MacroClock::now() + std::chrono::milliseconds(delayMs);
     return true;
 }
 // The hook only decides whether to swallow. Sending the tap happens on the macro
@@ -3287,7 +3285,7 @@ static int RunMacroSelfTest() {
 
     g_sendInput = MacroTestSend;
     g_opts.macros = 1u;                 // Z only
-    g_opts.macroSpeed = MACRO_PACED;
+    g_opts.repeatDelayMs = MACRO_PRESET_MS[MACRO_PACED];
     g_opts.macroToggleKey = 0;
     g_macrosPaused = false;
     g_modeVk.store(VK_CAPITAL);
@@ -3327,7 +3325,7 @@ static int RunMacroSelfTest() {
     if (g_macroTestLog.size() != afterRelease) return fail("macro kept going after release");
     if (!MacroTestPairs('Z', false)) return fail("Z sequence did not end released");
 
-    g_opts.macroSpeed = MACRO_SUPER_FAST;
+    g_opts.repeatDelayMs = MACRO_PRESET_MS[MACRO_SUPER_FAST];
     g_macroTestLog.clear();
     if (!TrackMacro('Z', true)) return fail("super fast did not start");
     int downs = 0, ups = 0;
@@ -3335,11 +3333,11 @@ static int RunMacroSelfTest() {
         if (e.vk != 'Z') return fail("super fast sent the wrong key");
         if (e.up) ++ups; else ++downs;
     }
-    if (downs != MACRO_BURST_TAPS || ups != MACRO_BURST_TAPS) return fail("super fast burst was not paired taps");
+    if (downs != 1 || ups != 1) return fail("super fast did not send exactly one tap");
     TrackMacro('Z', false);
 
     g_opts.macros = 1u << 6;            // M1
-    g_opts.macroSpeed = MACRO_FAST;
+    g_opts.repeatDelayMs = MACRO_PRESET_MS[MACRO_FAST];
     g_macroTestLog.clear();
     for (HeldMacro& s : g_heldMacros) s = {};
     if (TrackMacro(VK_LBUTTON, true, nullptr)) return fail("M1 ran outside Roblox");
@@ -3756,7 +3754,7 @@ enum {
     KB_MAC_0, KB_MAC_1, KB_MAC_2, KB_MAC_3, KB_MAC_4, KB_MAC_5, KB_MAC_6, KB_MAC_7, KB_MAC_8,
     KB_REPEAT_0, KB_REPEAT_LAST = KB_REPEAT_0 + MACRO_COUNT - 1,
     KB_STOP_REPEATS_ON_SWITCH,
-    KB_MSPD_0, KB_MSPD_1, KB_MSPD_2, KB_MKEY, KB_PAUSE_POPUP, KB_PAUSE_SOUND,
+    KB_MSPD_0, KB_MSPD_1, KB_MSPD_2, KB_REPEATWAIT, KB_MKEY, KB_PAUSE_POPUP, KB_PAUSE_SOUND,
     KB_FXKEY, KB_FXWAIT, KB_SANGKEY, KB_SANGWAIT, KB_FX_SWITCH, KB_SANG_SWITCH,
     KB_PROFILE_PICK, KB_PROFILE_CREATE, KB_PROFILE_SAVE, KB_PROFILE_DELETE,
     KB_CAPTURE_LEFT, KB_CAPTURE_CLEAR,
@@ -3883,6 +3881,8 @@ static int KbSangPanelLeft() { return KbContentR() - KbShortcutPanelWidth(); }
 static int KbFxPanelRight() { return KbSangPanelLeft() - 12; }
 static int KbFxPanelLeft() { return KbFxPanelRight() - KbShortcutPanelWidth(); }
 static RECT KbMacroWaitTrack(int id) {
+    if (id == KB_REPEATWAIT)
+        return { KbPx(KbContentX() + 16), KbPx(344), KbPx(KbFxPanelLeft() - 28), KbPx(350) };
     const int left = id == KB_FXWAIT ? KbFxPanelLeft() : KbSangPanelLeft();
     const int right = id == KB_FXWAIT ? KbFxPanelRight() : KbContentR();
     return { KbPx(left + 16), KbPx(344), KbPx(right - 16), KbPx(350) };
@@ -3892,7 +3892,7 @@ static RECT KbMSpdRect(int i) {
     const int first = KbContentX() + 16;
     const int width = (KbFxPanelLeft() - 12 - 16 - first - 2 * widthGap) / 3;
     const int left = first + i * (width + widthGap);
-    return { KbPx(left), KbPx(318), KbPx(left + width), KbPx(350) };
+    return { KbPx(left), KbPx(312), KbPx(left + width), KbPx(337) };
 }
 static RECT KbSegRect(int i) { return KbSpread(i, 4, 148, 36); }
 static RECT KbIndRect(int i) { return KbSpread(i, 5, 306, 36); }
@@ -3986,7 +3986,7 @@ static RECT KbRect(int id) {
     case KB_SANGKEY:      return { KbPx(KbContentR() - 110), KbPx(315), KbPx(KbContentR() - 12), KbPx(337) };
     case KB_FX_SWITCH:   return { KbPx(KbFxPanelRight() - 64), KbPx(291), KbPx(KbFxPanelRight() - 12), KbPx(312) };
     case KB_SANG_SWITCH: return { KbPx(KbContentR() - 64), KbPx(291), KbPx(KbContentR() - 12), KbPx(312) };
-    case KB_FXWAIT: case KB_SANGWAIT: {
+    case KB_REPEATWAIT: case KB_FXWAIT: case KB_SANGWAIT: {
         RECT t = KbMacroWaitTrack(id);
         return { t.left, t.top - KbPx(6), t.right, t.bottom + KbPx(7) };
     }
@@ -4181,7 +4181,7 @@ static bool KbTabDirty(int tab) {
     switch (tab) {
     case 0: return g_kbPending != g_modeVk.load() || g_kbMask != g_modeMask.load() || g_kbOpts.hideKey != g_opts.hideKey ||
                    g_kbOpts.modeSwitchEnabled != g_opts.modeSwitchEnabled || g_kbOpts.includeOff != g_opts.includeOff;
-    case 5: return g_kbOpts.macros != g_opts.macros || g_kbOpts.macroSpeed != g_opts.macroSpeed ||
+    case 5: return g_kbOpts.macros != g_opts.macros || g_kbOpts.repeatDelayMs != g_opts.repeatDelayMs ||
                    g_kbOpts.macroTogglePopup != g_opts.macroTogglePopup || g_kbOpts.macroToggleSound != g_opts.macroToggleSound ||
                    g_kbOpts.stopRepeatsOnSwitch != g_opts.stopRepeatsOnSwitch ||
                    g_kbOpts.repeatKeys != g_opts.repeatKeys ||
@@ -4223,6 +4223,7 @@ static void KbSegmentedShapes(Gdiplus::Graphics& g, int n, RECT (*rectOf)(int), 
         InflateRect(&sr, -KbPx(2), -KbPx(2));
         KbFillRound(g, sr, KB_RADIUS - 2, RGB(255, 255, 255), (BYTE)(13 * hot));
     }
+    if (pos < 0) return;
     int a = std::clamp((int)floorf(pos), 0, n - 1), b = std::min(a + 1, n - 1);
     float f = pos - (float)a;
     RECT sa = rectOf(a), sb = rectOf(b);
@@ -4904,11 +4905,10 @@ static void KbPaint(HWND hwnd) {
                 KbFlagShape(g, id, capture, acc);
             }
             KbFlagShape(g, KB_STOP_REPEATS_ON_SWITCH, g_kbOpts.stopRepeatsOnSwitch, acc);
-            KbSegmentedShapes(g, MACRO_SPEED_COUNT, KbMSpdRect, g_kbOpts.macroSpeed, KB_MSPD_0, acc, accHi);
-            for (const int id : {KB_FXWAIT, KB_SANGWAIT}) {
-                const bool fx = id == KB_FXWAIT;
-                const auto& range = fx ? RANGE_FX_MS : RANGE_SANG_MS;
-                const int delay = fx ? g_kbOpts.fxDelayMs : g_kbOpts.sangDelayMs;
+            KbSegmentedShapes(g, MACRO_SPEED_COUNT, KbMSpdRect, MacroPreset(g_kbOpts.repeatDelayMs), KB_MSPD_0, acc, accHi);
+            for (const int id : {KB_REPEATWAIT, KB_FXWAIT, KB_SANGWAIT}) {
+                const auto& range = id == KB_REPEATWAIT ? RANGE_REPEAT_MS : id == KB_FXWAIT ? RANGE_FX_MS : RANGE_SANG_MS;
+                const int delay = id == KB_REPEATWAIT ? g_kbOpts.repeatDelayMs : id == KB_FXWAIT ? g_kbOpts.fxDelayMs : g_kbOpts.sangDelayMs;
                 RECT t = KbMacroWaitTrack(id);
                 float p = (float)(delay - range.lo) / (range.hi - range.lo);
                 float x = t.left + (t.right - t.left) * p;
@@ -5115,9 +5115,11 @@ static void KbPaint(HWND hwnd) {
         KbText(dc, L"In Roblox, Stop on switch ends held repeats on slot keys, scroll, or a new M1 repeat.",
             { KbPx(KbContentX() + 16), KbPx(252), KbPx(KbContentR() - 16), KbPx(266) }, g_kbFontTiny, KB_TEXT_FAINT, DT_LEFT);
         KbText(dc, L"SPEED", { KbPx(KbContentX() + 16), KbPx(294), KbPx(KbContentR() - 16), KbPx(310) }, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
+        KbText(dc, std::to_wstring(g_kbOpts.repeatDelayMs) + L" ms per tap",
+            { KbPx(KbContentX() + 64), KbPx(294), KbPx(KbFxPanelLeft() - 28), KbPx(310) }, g_kbFontTiny, KB_TEXT_DIM, DT_RIGHT);
+        const int speedPreset = MacroPreset(g_kbOpts.repeatDelayMs);
         for (int i = 0; i < MACRO_SPEED_COUNT; i++) {
-            float closeness = std::clamp(1.0f - fabsf(g_kbOpts.macroSpeed - (float)i), 0.0f, 1.0f);
-            COLORREF c = KbMix(KbMix(KB_TEXT_FAINT, KB_TEXT_DIM, g_kbHot[KB_MSPD_0 + i]), AccOn(), closeness);
+            COLORREF c = speedPreset == i ? AccOn() : KbMix(KB_TEXT_DIM, KB_TEXT, g_kbHot[KB_MSPD_0 + i]);
             KbText(dc, SPEED_NAME[i], KbMSpdRect(i), g_kbFontChip, c, DT_CENTER);
         }
         const int fxLeft = KbPx(KbFxPanelLeft() + 16);
@@ -5302,13 +5304,13 @@ static void KbPickMacroConfig(HWND hwnd) {
     const int index = choice - 2;
     if (index == current) return;
     const unsigned existingMacros = current < 0 ? g_opts.macros : g_macroConfigs[current].macros;
-    const int existingSpeed = current < 0 ? g_opts.macroSpeed : g_macroConfigs[current].speed;
-    if ((g_kbOpts.macros != existingMacros || g_kbOpts.macroSpeed != existingSpeed) &&
+    const int existingDelay = current < 0 ? g_opts.repeatDelayMs : g_macroConfigs[current].repeatDelayMs;
+    if ((g_kbOpts.macros != existingMacros || g_kbOpts.repeatDelayMs != existingDelay) &&
         KbConfirmProfileAction(hwnd, L"Switch configs and discard your unsaved macro edits?", L"Switch config",
             MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES) return;
     g_kbOpts.macroConfig = index;
     g_kbOpts.macros = index < 0 ? g_opts.macros : g_macroConfigs[index].macros;
-    g_kbOpts.macroSpeed = index < 0 ? g_opts.macroSpeed : g_macroConfigs[index].speed;
+    g_kbOpts.repeatDelayMs = index < 0 ? g_opts.repeatDelayMs : g_macroConfigs[index].repeatDelayMs;
     KbRefreshMsg();
     KbRepaint(hwnd);
 }
@@ -5326,11 +5328,11 @@ static void KbEditMacroConfig(HWND hwnd, int button) {
         g_profilePromptOpen.store(false);
         if (result != IDOK) return;
         next = (int)configs.size();
-        configs.push_back({ std::move(name), g_kbOpts.macros, g_kbOpts.macroSpeed });
+        configs.push_back({ std::move(name), g_kbOpts.macros, g_kbOpts.repeatDelayMs });
     } else if (button == KB_PROFILE_SAVE) {
         configs[chosen].macros = g_kbOpts.macros;
-        configs[chosen].speed = g_kbOpts.macroSpeed;
-        if (active == chosen && (g_opts.macros != g_kbOpts.macros || g_opts.macroSpeed != g_kbOpts.macroSpeed)) active = -1;
+        configs[chosen].repeatDelayMs = g_kbOpts.repeatDelayMs;
+        if (active == chosen && !MatchesMacroConfig(g_opts, configs[chosen])) active = -1;
     } else {
         const std::wstring message = L"Delete the config \"" + configs[chosen].name + L"\"?";
         if (KbConfirmProfileAction(hwnd, message.c_str(), L"Delete config", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES) return;
@@ -5427,7 +5429,7 @@ static void KbCaptureEdge(HWND hwnd, DWORD key, bool released) {
     }
 }
 static void KbSetMacroSpeed(HWND hwnd, int i) {
-    g_kbOpts.macroSpeed = i;
+    g_kbOpts.repeatDelayMs = MACRO_PRESET_MS[i];
     KbRefreshMsg();
     KbRepaint(hwnd);
 }
@@ -5502,10 +5504,9 @@ static void KbSetAccent(HWND hwnd, int i) {
     KbRepaint(hwnd);
 }
 static void KbDragTo(HWND hwnd, int x) {
-    if (g_kbDrag == KB_FXWAIT || g_kbDrag == KB_SANGWAIT) {
-        const bool fx = g_kbDrag == KB_FXWAIT;
-        const auto& range = fx ? RANGE_FX_MS : RANGE_SANG_MS;
-        int& current = fx ? g_kbOpts.fxDelayMs : g_kbOpts.sangDelayMs;
+    if (g_kbDrag == KB_REPEATWAIT || g_kbDrag == KB_FXWAIT || g_kbDrag == KB_SANGWAIT) {
+        const auto& range = g_kbDrag == KB_REPEATWAIT ? RANGE_REPEAT_MS : g_kbDrag == KB_FXWAIT ? RANGE_FX_MS : RANGE_SANG_MS;
+        int& current = g_kbDrag == KB_REPEATWAIT ? g_kbOpts.repeatDelayMs : g_kbDrag == KB_FXWAIT ? g_kbOpts.fxDelayMs : g_kbOpts.sangDelayMs;
         RECT t = KbMacroWaitTrack(g_kbDrag);
         float n = (float)(x - t.left) / (float)std::max(1L, t.right - t.left);
         int steps = (range.hi - range.lo) / range.step;
@@ -5670,7 +5671,7 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             KbCaptureEdge(hwnd, VK_LBUTTON, false);
             return 0;
         }
-        if (hit == KB_FXWAIT || hit == KB_SANGWAIT || KbSliderIdx(hit) >= 0) {
+        if (hit == KB_REPEATWAIT || hit == KB_FXWAIT || hit == KB_SANGWAIT || KbSliderIdx(hit) >= 0) {
             g_kbDrag = hit;
             SetCapture(hwnd);
             KbDragTo(hwnd, (int)(short)LOWORD(lp));
@@ -5739,8 +5740,7 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             else {
                 if (pressed == KB_SAVE) {
                     const int index = g_kbOpts.macroConfig;
-                    if (index >= 0 && (g_kbOpts.macros != g_macroConfigs[index].macros ||
-                        g_kbOpts.macroSpeed != g_macroConfigs[index].speed)) g_kbOpts.macroConfig = -1;
+                    if (index >= 0 && !MatchesMacroConfig(g_kbOpts, g_macroConfigs[index])) g_kbOpts.macroConfig = -1;
                     ApplySettings(g_kbPending, g_kbMask, g_kbOpts);
                     if (g_opts.statusTip)
                         ShowTip(ModeKeyStatus() + (g_opts.modeSwitchEnabled ? L"\n" + CycleText() : L""), STATUS_TIP_MS);
