@@ -10,6 +10,7 @@
 #include <tlhelp32.h>
 #include <psapi.h>
 #include <timeapi.h>
+#include <mmsystem.h>
 #include <winhttp.h>
 #include <bcrypt.h>
 #pragma comment(lib, "user32.lib")
@@ -180,6 +181,8 @@ struct Opts {
     bool stopRepeatsOnSwitch = true;
     int macroConfig = -1;
     DWORD macroToggleKey = 0;
+    bool macroTogglePopup = true;
+    bool macroToggleSound = true;
     DWORD fxKey = 0;
     DWORD sangKey = 0;
     bool fxEnabled = true;
@@ -961,7 +964,7 @@ static bool HttpGetTextBounded(const std::wstring& host, const std::wstring& pat
     return result.first;
 }
 
-constexpr const wchar_t* APP_VERSION = L"1.0.9";
+constexpr const wchar_t* APP_VERSION = L"1.0.10";
 constexpr const wchar_t* UPDATE_API_HOST = L"api.github.com";
 constexpr const wchar_t* UPDATE_API_PATH = L"/repos/zxnkyzzzzz/metasoru/releases/latest";
 constexpr const char* UPDATE_URL_PREFIX = "https://github.com/zxnkyzzzzz/metasoru/releases/download/";
@@ -1479,6 +1482,8 @@ static std::string SerializeSettings(DWORD vk, unsigned mask, const Opts& o, con
         "\nMacros=" + std::to_string(o.macros) + "\nMacroSpeed=" + std::to_string(o.macroSpeed) +
         "\nStopRepeatsOnSwitch=" + (o.stopRepeatsOnSwitch ? "1" : "0") +
         "\nMacroToggleKey=" + std::to_string(o.macroToggleKey) +
+        "\nMacroTogglePopup=" + (o.macroTogglePopup ? "1" : "0") +
+        "\nMacroToggleSound=" + (o.macroToggleSound ? "1" : "0") +
         "\nFxKey=" + std::to_string(o.fxKey) +
         "\nSangKey=" + std::to_string(o.sangKey) +
         "\nFxEnabled=" + (o.fxEnabled ? "1" : "0") +
@@ -1504,6 +1509,7 @@ static bool OptsEqual(const Opts& a, const Opts& b) {
            a.macros == b.macros && a.macroSpeed == b.macroSpeed && a.macroToggleKey == b.macroToggleKey && a.fxKey == b.fxKey && a.sangKey == b.sangKey &&
            a.fxEnabled == b.fxEnabled && a.sangEnabled == b.sangEnabled &&
            a.stopRepeatsOnSwitch == b.stopRepeatsOnSwitch &&
+           a.macroTogglePopup == b.macroTogglePopup && a.macroToggleSound == b.macroToggleSound &&
            a.repeatKeys == b.repeatKeys &&
            a.fxDelayMs == b.fxDelayMs && a.macroConfig == b.macroConfig;
 }
@@ -1561,6 +1567,8 @@ static bool ParseSettings(const std::string& body, DWORD& vk, unsigned& mask, ch
     o.fxEnabled = ParseFlag(body, "\nFxEnabled=", o.fxEnabled);
     o.sangEnabled = ParseFlag(body, "\nSangEnabled=", o.sangEnabled);
     o.stopRepeatsOnSwitch = ParseFlag(body, "\nStopRepeatsOnSwitch=", o.stopRepeatsOnSwitch);
+    o.macroTogglePopup = ParseFlag(body, "\nMacroTogglePopup=", o.macroTogglePopup);
+    o.macroToggleSound = ParseFlag(body, "\nMacroToggleSound=", o.macroToggleSound);
     long v = 0;
     if (ParseInt(body, "TipStyle=", v) && v >= 0 && v < TIP_STYLES) o.tipStyle = (int)v;
     if (ParseInt(body, "Indicator=", v) && v >= 0 && v < IND_CHOICES) o.indicator = (int)v;
@@ -2298,6 +2306,46 @@ static void ShowTip(const std::wstring& text, UINT ms) {
     SendMessageW(g_tipHwnd, TTM_TRACKACTIVATE, TRUE, (LPARAM)&g_tipInfo);
     SetWindowPos(g_tipHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SetTimer(g_mainHwnd, TIMER_HIDE_TIP, ms, nullptr);
+}
+
+struct MacroFeedbackWave {
+    static constexpr DWORD sampleRate = 22050;
+    static constexpr DWORD sampleCount = sampleRate * 85 / 1000;
+    DWORD riff = mmioFOURCC('R', 'I', 'F', 'F');
+    DWORD riffSize = 36 + sampleCount * sizeof(int16_t);
+    DWORD wave = mmioFOURCC('W', 'A', 'V', 'E');
+    DWORD fmt = mmioFOURCC('f', 'm', 't', ' ');
+    DWORD fmtSize = 16;
+    WORD format = WAVE_FORMAT_PCM;
+    WORD channels = 1;
+    DWORD rate = sampleRate;
+    DWORD byteRate = sampleRate * sizeof(int16_t);
+    WORD blockAlign = sizeof(int16_t);
+    WORD bits = 16;
+    DWORD data = mmioFOURCC('d', 'a', 't', 'a');
+    DWORD dataSize = sampleCount * sizeof(int16_t);
+    int16_t samples[sampleCount]{};
+
+    explicit MacroFeedbackWave(double frequency) {
+        constexpr double tau = 6.283185307179586;
+        constexpr DWORD fadeSamples = sampleRate / 125;
+        for (DWORD i = 0; i < sampleCount; ++i) {
+            const DWORD edge = std::min(i, sampleCount - 1 - i);
+            const double envelope = std::min(1.0, double(edge) / fadeSamples);
+            samples[i] = (int16_t)(5200.0 * envelope * std::sin(tau * frequency * i / sampleRate));
+        }
+    }
+};
+static_assert(offsetof(MacroFeedbackWave, samples) == 44, "PCM samples must follow the WAV header");
+
+static void ShowMacroToggleFeedback(bool paused) {
+    if (g_opts.macroTogglePopup)
+        ShowTip(paused ? L"MetaSoru\nMacros paused" : L"MetaSoru\nMacros on", STATUS_TIP_MS);
+    if (g_opts.macroToggleSound) {
+        static const MacroFeedbackWave pauseTone(350), resumeTone(880);
+        const auto& tone = paused ? pauseTone : resumeTone;
+        PlaySoundW(reinterpret_cast<LPCWSTR>(&tone), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+    }
 }
 
 static NOTIFYICONDATAW g_nid = {};
@@ -3618,7 +3666,8 @@ enum {
     KB_MAC_0, KB_MAC_1, KB_MAC_2, KB_MAC_3, KB_MAC_4, KB_MAC_5, KB_MAC_6, KB_MAC_7, KB_MAC_8,
     KB_REPEAT_0, KB_REPEAT_LAST = KB_REPEAT_0 + MACRO_COUNT - 1,
     KB_STOP_REPEATS_ON_SWITCH,
-    KB_MSPD_0, KB_MSPD_1, KB_MSPD_2, KB_MKEY, KB_FXKEY, KB_FXWAIT, KB_SANGKEY, KB_FX_SWITCH, KB_SANG_SWITCH,
+    KB_MSPD_0, KB_MSPD_1, KB_MSPD_2, KB_MKEY, KB_PAUSE_POPUP, KB_PAUSE_SOUND,
+    KB_FXKEY, KB_FXWAIT, KB_SANGKEY, KB_FX_SWITCH, KB_SANG_SWITCH,
     KB_PROFILE_PICK, KB_PROFILE_CREATE, KB_PROFILE_SAVE, KB_PROFILE_DELETE,
     KB_CAPTURE_LEFT, KB_CAPTURE_CLEAR,
     KB_NELEM
@@ -3788,7 +3837,7 @@ static RECT KbSwatchRect(int i) {
 }
 constexpr int KB_MACRO_PANEL_TOP = 372, KB_MACRO_PANEL_BOTTOM = 451;
 constexpr int KB_MACRO_CONTROL_TOP = 398, KB_MACRO_CONTROL_BOTTOM = 426;
-static int KbMacroKeyPanelRight() { return KbContentX() + 224; }
+static int KbMacroKeyPanelRight() { return KbContentX() + 256; }
 static int KbProfilePanelLeft() { return KbMacroKeyPanelRight() + 12; }
 static RECT KbProfileRect(int id) {
     constexpr int width = 96, gap = 8;
@@ -3849,7 +3898,11 @@ static RECT KbRect(int id) {
         return { t.left, t.top - KbPx(6), t.right, t.bottom + KbPx(7) };
     }
     case KB_MKEY:         return { KbPx(KbContentX() + 16), KbPx(KB_MACRO_CONTROL_TOP),
-                                   KbPx(KbContentX() + 130), KbPx(KB_MACRO_CONTROL_BOTTOM) };
+                                   KbPx(KbContentX() + 120), KbPx(KB_MACRO_CONTROL_BOTTOM) };
+    case KB_PAUSE_POPUP: case KB_PAUSE_SOUND: {
+        const int right = KbMacroKeyPanelRight() - 16 - (id == KB_PAUSE_POPUP ? 60 : 0);
+        return { KbPx(right - 50), KbPx(KB_MACRO_CONTROL_TOP), KbPx(right), KbPx(KB_MACRO_CONTROL_BOTTOM) };
+    }
     case KB_MODE_OFF: case KB_MODE_X: case KB_MODE_Z: case KB_MODE_C: case KB_MODE_V:
         return KbChipRect(id - KB_MODE_OFF);
     case KB_MODE_ADD:
@@ -4036,6 +4089,7 @@ static bool KbTabDirty(int tab) {
     case 0: return g_kbPending != g_modeVk.load() || g_kbMask != g_modeMask.load() || g_kbOpts.hideKey != g_opts.hideKey ||
                    g_kbOpts.modeSwitchEnabled != g_opts.modeSwitchEnabled || g_kbOpts.includeOff != g_opts.includeOff;
     case 5: return g_kbOpts.macros != g_opts.macros || g_kbOpts.macroSpeed != g_opts.macroSpeed ||
+                   g_kbOpts.macroTogglePopup != g_opts.macroTogglePopup || g_kbOpts.macroToggleSound != g_opts.macroToggleSound ||
                    g_kbOpts.stopRepeatsOnSwitch != g_opts.stopRepeatsOnSwitch ||
                    g_kbOpts.repeatKeys != g_opts.repeatKeys ||
                    g_kbOpts.macroToggleKey != g_opts.macroToggleKey || g_kbOpts.macroConfig != g_opts.macroConfig ||
@@ -4728,6 +4782,8 @@ static void KbPaint(HWND hwnd) {
             profileCard.left = KbPx(KbProfilePanelLeft());
             KbFillRound(g, cardC, KB_RADIUS, KB_CARD);
             KbStrokeRound(g, cardC, KB_RADIUS, KB_LINE, 220);
+            KbFlagShape(g, KB_PAUSE_POPUP, g_kbOpts.macroTogglePopup, acc);
+            KbFlagShape(g, KB_PAUSE_SOUND, g_kbOpts.macroToggleSound, acc);
             KbFillRound(g, profileCard, KB_RADIUS, KB_CARD);
             KbStrokeRound(g, profileCard, KB_RADIUS, KB_LINE, 220);
             for (int id = KB_PROFILE_PICK; id <= KB_PROFILE_DELETE; ++id) {
@@ -4991,8 +5047,15 @@ static void KbPaint(HWND hwnd) {
             KbText(dc, labels[id - KB_PROFILE_CREATE], KbRect(id), g_kbFontBtn,
                 KbProfileEnabled(id) ? KB_TEXT : KB_TEXT_FAINT, DT_CENTER);
         const int pauseLeft = KbPx(KbContentX() + 16), pauseRight = KbPx(KbMacroKeyPanelRight() - 16);
-        KbText(dc, L"PAUSE / RESUME KEY", { pauseLeft, caption.top, pauseRight, caption.bottom },
+        KbText(dc, L"PAUSE / RESUME", { pauseLeft, caption.top, KbRect(KB_MKEY).right, caption.bottom },
             g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
+        for (int id : {KB_PAUSE_POPUP, KB_PAUSE_SOUND}) {
+            const RECT button = KbRect(id);
+            const bool popup = id == KB_PAUSE_POPUP;
+            KbText(dc, popup ? L"POPUP" : L"SOUND", { button.left, caption.top, button.right, caption.bottom },
+                g_kbFontLabel, KB_TEXT_FAINT, DT_CENTER);
+            KbFlagText(dc, id, popup ? g_kbOpts.macroTogglePopup : g_kbOpts.macroToggleSound, accHi);
+        }
         KbText(dc, capMacro ? std::wstring(L"Recording")
                             : (g_kbOpts.macroToggleKey ? ShortcutName(g_kbOpts.macroToggleKey) : std::wstring(L"None")),
             KbRect(KB_MKEY), g_kbFontTiny,
@@ -5534,6 +5597,8 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             else if (pressed == KB_CAPTURE_CLEAR) KbFinishBinding(hwnd, g_kbCapTarget == CAP_REPEAT ? MACRO_KEYS[g_kbRepeatIndex].vk : 0);
             else if (pressed >= KB_MSPD_0 && pressed <= KB_MSPD_2) KbSetMacroSpeed(hwnd, pressed - KB_MSPD_0);
             else if (pressed == KB_MKEY) KbToggleCapture(hwnd, CAP_PAUSE);
+            else if (pressed == KB_PAUSE_POPUP) KbToggleFlag(hwnd, g_kbOpts.macroTogglePopup);
+            else if (pressed == KB_PAUSE_SOUND) KbToggleFlag(hwnd, g_kbOpts.macroToggleSound);
             else if (pressed == KB_FXKEY) KbToggleCapture(hwnd, CAP_FX);
             else if (pressed == KB_SANGKEY) KbToggleCapture(hwnd, CAP_SANG);
             else if (pressed == KB_FX_SWITCH) KbToggleFlag(hwnd, g_kbOpts.fxEnabled);
@@ -5931,7 +5996,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if ((DWORD)wp != g_macroToggleVk.load()) return 0;
         g_macrosPaused = !g_macrosPaused;
         RequestMacroStop();
-        ShowTip(g_macrosPaused ? L"MetaSoru\nMacros paused" : L"MetaSoru\nMacros on", STATUS_TIP_MS);
+        ShowMacroToggleFeedback(g_macrosPaused.load());
         if (g_kbHwnd) PostMessageW(g_kbHwnd, WM_APP_REFRESH, 0, 0);
         return 0;
     case WM_APP_TOGGLE_TASKBAR:
