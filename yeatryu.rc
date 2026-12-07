@@ -6,17 +6,17 @@
 204 RCDATA "art_lodge.png"
 205 RCDATA "art_violet.jpg"
 1 VERSIONINFO
-FILEVERSION 1,1,5,0
-PRODUCTVERSION 1,1,5,0
+FILEVERSION 1,1,6,0
+PRODUCTVERSION 1,1,6,0
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "FileDescription", "MetaSoru"
-      VALUE "FileVersion", "1.1.5"
+      VALUE "FileVersion", "1.1.6"
       VALUE "ProductName", "MetaSoru"
-      VALUE "ProductVersion", "1.1.5"
+      VALUE "ProductVersion", "1.1.6"
       VALUE "InternalName", "MetaSoru"
       VALUE "OriginalFilename", "MetaSoru.exe"
     END

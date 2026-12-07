@@ -984,7 +984,7 @@ static bool HttpGetTextBounded(const std::wstring& host, const std::wstring& pat
     return result.first;
 }
 
-constexpr const wchar_t* APP_VERSION = L"1.1.5";
+constexpr const wchar_t* APP_VERSION = L"1.1.6";
 constexpr const wchar_t* UPDATE_API_HOST = L"api.github.com";
 constexpr const wchar_t* UPDATE_API_PATH = L"/repos/zxnkyzzzzz/metasoru/releases/latest";
 constexpr const char* UPDATE_URL_PREFIX = "https://github.com/zxnkyzzzzz/metasoru/releases/download/";
@@ -3799,7 +3799,7 @@ enum {
     KB_REPEAT_0, KB_REPEAT_LAST = KB_REPEAT_0 + MACRO_COUNT - 1,
     KB_STOP_REPEATS_ON_SWITCH,
     KB_MSPD_0, KB_MSPD_1, KB_MSPD_2, KB_REPEATWAIT, KB_MKEY, KB_PAUSE_POPUP, KB_PAUSE_SOUND, KB_RESUME_HELD,
-    KB_FXKEY, KB_FXWAIT, KB_SANGKEY, KB_SANGWAIT, KB_FX_SWITCH, KB_SANG_SWITCH,
+    KB_FXKEY, KB_FXWAIT, KB_SANGKEY, KB_FX_SWITCH, KB_SANG_SWITCH,
     KB_PROFILE_PICK, KB_PROFILE_CREATE, KB_PROFILE_SAVE, KB_PROFILE_DELETE,
     KB_CAPTURE_LEFT, KB_CAPTURE_CLEAR,
     KB_NELEM
@@ -3837,6 +3837,8 @@ static bool g_kbTrackingMouse = false;
 static HFONT g_kbFontSmall = nullptr, g_kbFontTiny = nullptr, g_kbFontChip = nullptr, g_kbFontKey = nullptr,
              g_kbFontBtn = nullptr, g_kbFontNum = nullptr, g_kbFontTitle = nullptr, g_kbFontLabel = nullptr;
 static HICON g_kbIcon = nullptr;
+static HWND g_kbSangDelayEdit = nullptr;
+constexpr int IDC_SANG_DELAY = 1006;
 static const wchar_t* KB_NOTE = L"This key is captured while MetaSoru runs.";
 static const wchar_t* KB_FIRST_NOTE = L"Caps Lock is the default. Click Change key to switch.";
 
@@ -3927,9 +3929,11 @@ static int KbFxPanelLeft() { return KbFxPanelRight() - KbShortcutPanelWidth(); }
 static RECT KbMacroWaitTrack(int id) {
     if (id == KB_REPEATWAIT)
         return { KbPx(KbContentX() + 16), KbPx(344), KbPx(KbFxPanelLeft() - 28), KbPx(350) };
-    const int left = id == KB_FXWAIT ? KbFxPanelLeft() : KbSangPanelLeft();
-    const int right = id == KB_FXWAIT ? KbFxPanelRight() : KbContentR();
-    return { KbPx(left + 16), KbPx(344), KbPx(right - 16), KbPx(350) };
+    return { KbPx(KbFxPanelLeft() + 16), KbPx(344), KbPx(KbFxPanelRight() - 16), KbPx(350) };
+}
+static RECT KbSangDelayRect() {
+    const int left = KbSangPanelLeft() + 16;
+    return { KbPx(left + 45), KbPx(338), KbPx(left + 87), KbPx(355) };
 }
 static RECT KbMSpdRect(int i) {
     constexpr int widthGap = 8;
@@ -4030,7 +4034,7 @@ static RECT KbRect(int id) {
     case KB_SANGKEY:      return { KbPx(KbContentR() - 110), KbPx(315), KbPx(KbContentR() - 12), KbPx(337) };
     case KB_FX_SWITCH:   return { KbPx(KbFxPanelRight() - 64), KbPx(291), KbPx(KbFxPanelRight() - 12), KbPx(312) };
     case KB_SANG_SWITCH: return { KbPx(KbContentR() - 64), KbPx(291), KbPx(KbContentR() - 12), KbPx(312) };
-    case KB_REPEATWAIT: case KB_FXWAIT: case KB_SANGWAIT: {
+    case KB_REPEATWAIT: case KB_FXWAIT: {
         RECT t = KbMacroWaitTrack(id);
         return { t.left, t.top - KbPx(6), t.right, t.bottom + KbPx(7) };
     }
@@ -4242,9 +4246,6 @@ static bool KbTabDirty(int tab) {
                    g_kbOpts.autoUpdate != g_opts.autoUpdate || g_kbOpts.accent != g_opts.accent;
     }
     return false;
-}
-static bool KbHasUnsavedSettings() {
-    return g_kbPending != g_modeVk.load() || g_kbMask != g_modeMask.load() || !OptsEqual(g_kbOpts, g_opts);
 }
 
 static void KbFlagShape(Gdiplus::Graphics& g, int id, bool enabled, COLORREF accent) {
@@ -4954,9 +4955,9 @@ static void KbPaint(HWND hwnd) {
             KbFlagShape(g, KB_STOP_REPEATS_ON_SWITCH, g_kbOpts.stopRepeatsOnSwitch, acc);
             KbFlagShape(g, KB_RESUME_HELD, g_kbOpts.resumeHeldRepeats, acc);
             KbSegmentedShapes(g, MACRO_SPEED_COUNT, KbMSpdRect, MacroPreset(g_kbOpts.repeatDelayMs), KB_MSPD_0, acc, accHi);
-            for (const int id : {KB_REPEATWAIT, KB_FXWAIT, KB_SANGWAIT}) {
-                const auto& range = id == KB_REPEATWAIT ? RANGE_REPEAT_MS : id == KB_FXWAIT ? RANGE_FX_MS : RANGE_SANG_MS;
-                const int delay = id == KB_REPEATWAIT ? g_kbOpts.repeatDelayMs : id == KB_FXWAIT ? g_kbOpts.fxDelayMs : g_kbOpts.sangDelayMs;
+            for (const int id : {KB_REPEATWAIT, KB_FXWAIT}) {
+                const auto& range = id == KB_REPEATWAIT ? RANGE_REPEAT_MS : RANGE_FX_MS;
+                const int delay = id == KB_REPEATWAIT ? g_kbOpts.repeatDelayMs : g_kbOpts.fxDelayMs;
                 RECT t = KbMacroWaitTrack(id);
                 float p = (float)(delay - range.lo) / (range.hi - range.lo);
                 float x = t.left + (t.right - t.left) * p;
@@ -5189,9 +5190,14 @@ static void KbPaint(HWND hwnd) {
         const RECT sangKey = KbRect(KB_SANGKEY), sangSwitch = KbRect(KB_SANG_SWITCH);
         KbText(dc, L"Desync Sang C", { sangLeft, sangSwitch.top, sangSwitch.left - KbPx(8), sangSwitch.bottom }, g_kbFontBtn,
             KB_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        const std::wstring sangWait = L"M1 \u2192 1 \u2192 C  \u00b7  " + std::to_wstring(g_kbOpts.sangDelayMs) + L" ms";
-        KbText(dc, sangWait, { sangLeft, sangKey.top, sangKey.left - KbPx(4), sangKey.bottom },
+        KbText(dc, L"M1 \u2192 1 \u2192 C", { sangLeft, sangKey.top, sangKey.left - KbPx(4), sangKey.bottom },
             g_kbFontTiny, KB_TEXT_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        const RECT sangDelay = KbSangDelayRect();
+        KbText(dc, L"Delay", { sangLeft, sangDelay.top, sangDelay.left - KbPx(4), sangDelay.bottom },
+            g_kbFontTiny, KB_TEXT_DIM, DT_LEFT);
+        const std::wstring delayRange = L"ms (" + std::to_wstring(RANGE_SANG_MS.lo) + L"\u2013" + std::to_wstring(RANGE_SANG_MS.hi) + L")";
+        KbText(dc, delayRange, { sangDelay.right + KbPx(6), sangDelay.top, sangKey.right, sangDelay.bottom },
+            g_kbFontTiny, KB_TEXT_DIM, DT_LEFT);
         KbText(dc, capSang ? std::wstring(L"Recording") : (g_kbOpts.sangKey ? ShortcutName(g_kbOpts.sangKey) : L"Bind key"),
             sangKey, g_kbFontTiny, capSang ? accHi : KbMix(KB_TEXT_DIM, KB_TEXT, g_kbHot[KB_SANGKEY]), DT_CENTER);
         KbFlagText(dc, KB_SANG_SWITCH, g_kbOpts.sangEnabled, accHi);
@@ -5407,6 +5413,7 @@ static void KbUpdateStatsTimer(HWND hwnd) {
 static void KbSetTab(HWND hwnd, int tab) {
     if (g_kbTab == tab) return;
     g_kbTab = tab;
+    if (g_kbSangDelayEdit) ShowWindow(g_kbSangDelayEdit, tab == 5 ? SW_SHOWNA : SW_HIDE);
     if (g_kbCapturing) { g_kbCapturing = false; KbRefreshMsg(); }
     g_kbHover = KB_NONE;
     for (float& hot : g_kbHot) hot = 0;
@@ -5556,9 +5563,9 @@ static void KbSetAccent(HWND hwnd, int i) {
     KbRepaint(hwnd);
 }
 static void KbDragTo(HWND hwnd, int x) {
-    if (g_kbDrag == KB_REPEATWAIT || g_kbDrag == KB_FXWAIT || g_kbDrag == KB_SANGWAIT) {
-        const auto& range = g_kbDrag == KB_REPEATWAIT ? RANGE_REPEAT_MS : g_kbDrag == KB_FXWAIT ? RANGE_FX_MS : RANGE_SANG_MS;
-        int& current = g_kbDrag == KB_REPEATWAIT ? g_kbOpts.repeatDelayMs : g_kbDrag == KB_FXWAIT ? g_kbOpts.fxDelayMs : g_kbOpts.sangDelayMs;
+    if (g_kbDrag == KB_REPEATWAIT || g_kbDrag == KB_FXWAIT) {
+        const auto& range = g_kbDrag == KB_REPEATWAIT ? RANGE_REPEAT_MS : RANGE_FX_MS;
+        int& current = g_kbDrag == KB_REPEATWAIT ? g_kbOpts.repeatDelayMs : g_kbOpts.fxDelayMs;
         RECT t = KbMacroWaitTrack(g_kbDrag);
         float n = (float)(x - t.left) / (float)std::max(1L, t.right - t.left);
         int steps = (range.hi - range.lo) / range.step;
@@ -5592,14 +5599,35 @@ static void KbReset(HWND hwnd) {
     g_kbMask = ALL_MODES;
     const int oldInd = g_kbOpts.indicator;
     g_kbOpts = Opts();
+    if (g_kbSangDelayEdit) SetWindowTextW(g_kbSangDelayEdit, std::to_wstring(g_kbOpts.sangDelayMs).c_str());
     if (g_kbOpts.indicator != oldInd) IndicatorPreview(g_kbOpts.indicator, g_mode.load(), g_kbOpts.accent);
     KbRefreshMsg();
     KbRepaint(hwnd);
 }
 
+static std::optional<int> KbReadSangDelay() {
+    if (!g_kbSangDelayEdit) return g_kbOpts.sangDelayMs;
+    wchar_t text[12]{};
+    if (GetWindowTextLengthW(g_kbSangDelayEdit) >= (int)_countof(text)) return std::nullopt;
+    const int length = GetWindowTextW(g_kbSangDelayEdit, text, _countof(text));
+    if (!length) return std::nullopt;
+    int number = 0;
+    for (int i = 0; i < length; ++i) {
+        if (text[i] < L'0' || text[i] > L'9') return std::nullopt;
+        number = number * 10 + (text[i] - L'0');
+        if (number > RANGE_SANG_MS.hi) return std::nullopt;
+    }
+    if (number < RANGE_SANG_MS.lo) return std::nullopt;
+    return number;
+}
+static bool KbHasUnsavedSettings() {
+    return g_kbPending != g_modeVk.load() || g_kbMask != g_modeMask.load() ||
+        !OptsEqual(g_kbOpts, g_opts) || !KbReadSangDelay();
+}
+
 static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-    case WM_CREATE:
+    case WM_CREATE: {
         g_kbFontSmall = KbFont(12, FW_NORMAL);
         g_kbFontTiny = KbFont(11, FW_NORMAL);
         g_kbFontChip = KbFont(12, FW_SEMIBOLD);
@@ -5609,7 +5637,38 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         g_kbFontTitle = KbFont(22, FW_BOLD);
         g_kbFontLabel = KbFont(10, FW_SEMIBOLD);
         g_kbIcon = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_MEOW), IMAGE_ICON, KbPx(24), KbPx(24), 0);
+        const RECT edit = KbSangDelayRect();
+        g_kbSangDelayEdit = CreateWindowExW(0, L"EDIT", std::to_wstring(g_kbOpts.sangDelayMs).c_str(),
+            WS_CHILD | WS_BORDER | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
+            edit.left, edit.top, edit.right - edit.left, edit.bottom - edit.top,
+            hwnd, (HMENU)(INT_PTR)IDC_SANG_DELAY, GetModuleHandleW(nullptr), nullptr);
+        if (g_kbSangDelayEdit) {
+            SendMessageW(g_kbSangDelayEdit, WM_SETFONT, (WPARAM)g_kbFontTiny, FALSE);
+            SendMessageW(g_kbSangDelayEdit, EM_SETLIMITTEXT, 11, 0);
+            if (g_kbTab == 5) ShowWindow(g_kbSangDelayEdit, SW_SHOWNA);
+        }
         return 0;
+    }
+    case WM_CTLCOLOREDIT:
+        if (g_kbSangDelayEdit && (HWND)lp == g_kbSangDelayEdit) {
+            HDC dc = (HDC)wp;
+            SetTextColor(dc, KB_TEXT);
+            SetBkColor(dc, KB_CHIP);
+            SetDCBrushColor(dc, KB_CHIP);
+            return (LRESULT)GetStockObject(DC_BRUSH);
+        }
+        break;
+    case WM_COMMAND:
+        if (g_kbSangDelayEdit && (HWND)lp == g_kbSangDelayEdit) {
+            if (HIWORD(wp) == EN_SETFOCUS) g_kbCapturing = false;
+            else if (HIWORD(wp) == EN_CHANGE) {
+                if (const auto delay = KbReadSangDelay()) g_kbOpts.sangDelayMs = *delay;
+            }
+            KbRefreshMsg();
+            KbRepaint(hwnd);
+            return 0;
+        }
+        break;
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT:
@@ -5723,7 +5782,7 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             KbCaptureEdge(hwnd, VK_LBUTTON, false);
             return 0;
         }
-        if (hit == KB_REPEATWAIT || hit == KB_FXWAIT || hit == KB_SANGWAIT || KbSliderIdx(hit) >= 0) {
+        if (hit == KB_REPEATWAIT || hit == KB_FXWAIT || KbSliderIdx(hit) >= 0) {
             g_kbDrag = hit;
             SetCapture(hwnd);
             KbDragTo(hwnd, (int)(short)LOWORD(lp));
@@ -5792,6 +5851,18 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             else if (pressed == KB_MIN) ShowWindow(hwnd, SW_MINIMIZE);
             else {
                 if (pressed == KB_SAVE) {
+                    const auto delay = KbReadSangDelay();
+                    if (!delay) {
+                        KbSetTab(hwnd, 5);
+                        SetFocus(g_kbSangDelayEdit);
+                        SendMessageW(g_kbSangDelayEdit, EM_SETSEL, 0, -1);
+                        g_kbMsg = L"Enter a whole number from " + std::to_wstring(RANGE_SANG_MS.lo) + L" to " +
+                            std::to_wstring(RANGE_SANG_MS.hi) + L" ms for Desync Sang C.";
+                        g_kbMsgKind = KB_MSG_ERROR;
+                        KbRepaint(hwnd);
+                        return 0;
+                    }
+                    g_kbOpts.sangDelayMs = *delay;
                     const int index = g_kbOpts.macroConfig;
                     if (index >= 0 && !MatchesMacroConfig(g_kbOpts, g_macroConfigs[index])) g_kbOpts.macroConfig = -1;
                     ApplySettings(g_kbPending, g_kbMask, g_kbOpts);
@@ -5807,6 +5878,7 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     }
     case WM_DESTROY:
         g_kbHwnd = nullptr;
+        g_kbSangDelayEdit = nullptr;
         g_kbIsFg.store(false);
         if (g_mainHwnd) ShowWindow(g_mainHwnd, g_taskbarHidden ? SW_HIDE : SW_SHOWMINNOACTIVE);
         g_kbTrackingMouse = false;
@@ -5905,7 +5977,7 @@ static void OpenKeybindDialog(bool firstRun, int initialTab = 0) {
         y = std::clamp(g_winY, (int)mi.rcWork.top, std::max((int)mi.rcWork.top, (int)mi.rcWork.bottom - h));
     }
     g_kbHwnd = CreateWindowExW(g_taskbarHidden ? WS_EX_TOOLWINDOW : 0,
-        L"SoruAutoXKeybind", L"MetaSoru", WS_POPUP | WS_MINIMIZEBOX, x, y, w, h, nullptr, nullptr, hi, nullptr);
+        L"SoruAutoXKeybind", L"MetaSoru", WS_POPUP | WS_MINIMIZEBOX | WS_CLIPCHILDREN, x, y, w, h, nullptr, nullptr, hi, nullptr);
     if (!g_kbHwnd) return;
 
     DWORD corner = 2;
