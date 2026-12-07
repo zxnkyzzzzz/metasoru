@@ -177,6 +177,7 @@ struct Opts {
     unsigned macros = 0;
     std::array<DWORD, MACRO_COUNT> repeatKeys = DefaultRepeatKeys();
     int macroSpeed = MACRO_PACED;
+    bool stopRepeatsOnSwitch = true;
     int macroConfig = -1;
     DWORD macroToggleKey = 0;
     DWORD fxKey = 0;
@@ -315,6 +316,7 @@ static std::atomic<DWORD> g_macroToggleVk{ 0 }, g_fxVk{ 0 }, g_sangVk{ 0 };
 static std::atomic<bool> g_fxEnabled{ true }, g_sangEnabled{ true };
 static std::atomic<DWORD> g_repeatKeys[MACRO_COUNT];
 static std::atomic<unsigned> g_repeatMask{ 0 };
+static std::atomic<bool> g_stopRepeatsOnSwitch{ true };
 static std::atomic<int> g_repeatSpeed{ MACRO_PACED };
 static std::atomic<int> g_fxDelayMs{ RANGE_FX_MS.def };
 static std::atomic<bool> g_profilePromptOpen{ false };
@@ -959,7 +961,7 @@ static bool HttpGetTextBounded(const std::wstring& host, const std::wstring& pat
     return result.first;
 }
 
-constexpr const wchar_t* APP_VERSION = L"1.0.8";
+constexpr const wchar_t* APP_VERSION = L"1.0.9";
 constexpr const wchar_t* UPDATE_API_HOST = L"api.github.com";
 constexpr const wchar_t* UPDATE_API_PATH = L"/repos/zxnkyzzzzz/metasoru/releases/latest";
 constexpr const char* UPDATE_URL_PREFIX = "https://github.com/zxnkyzzzzz/metasoru/releases/download/";
@@ -1475,6 +1477,7 @@ static std::string SerializeSettings(DWORD vk, unsigned mask, const Opts& o, con
         "\nAutoUpdate=" + (o.autoUpdate ? "1" : "0") + "\nAccent=" + std::to_string(o.accent) + "\nAccentN=7" +
         "\nUseAttr=" + (o.useAttr ? "1" : "0") + "\nHideKey=" + std::to_string(o.hideKey) +
         "\nMacros=" + std::to_string(o.macros) + "\nMacroSpeed=" + std::to_string(o.macroSpeed) +
+        "\nStopRepeatsOnSwitch=" + (o.stopRepeatsOnSwitch ? "1" : "0") +
         "\nMacroToggleKey=" + std::to_string(o.macroToggleKey) +
         "\nFxKey=" + std::to_string(o.fxKey) +
         "\nSangKey=" + std::to_string(o.sangKey) +
@@ -1500,6 +1503,7 @@ static bool OptsEqual(const Opts& a, const Opts& b) {
            a.modeSwitchEnabled == b.modeSwitchEnabled && a.includeOff == b.includeOff &&
            a.macros == b.macros && a.macroSpeed == b.macroSpeed && a.macroToggleKey == b.macroToggleKey && a.fxKey == b.fxKey && a.sangKey == b.sangKey &&
            a.fxEnabled == b.fxEnabled && a.sangEnabled == b.sangEnabled &&
+           a.stopRepeatsOnSwitch == b.stopRepeatsOnSwitch &&
            a.repeatKeys == b.repeatKeys &&
            a.fxDelayMs == b.fxDelayMs && a.macroConfig == b.macroConfig;
 }
@@ -1556,6 +1560,7 @@ static bool ParseSettings(const std::string& body, DWORD& vk, unsigned& mask, ch
     o.includeOff = ParseFlag(body, "\nIncludeOff=", o.includeOff);
     o.fxEnabled = ParseFlag(body, "\nFxEnabled=", o.fxEnabled);
     o.sangEnabled = ParseFlag(body, "\nSangEnabled=", o.sangEnabled);
+    o.stopRepeatsOnSwitch = ParseFlag(body, "\nStopRepeatsOnSwitch=", o.stopRepeatsOnSwitch);
     long v = 0;
     if (ParseInt(body, "TipStyle=", v) && v >= 0 && v < TIP_STYLES) o.tipStyle = (int)v;
     if (ParseInt(body, "Indicator=", v) && v >= 0 && v < IND_CHOICES) o.indicator = (int)v;
@@ -1607,6 +1612,7 @@ static void SyncTiming(const Opts& o) {
     g_sangEnabled.store(o.sangEnabled);
     for (int i = 0; i < MACRO_COUNT; ++i) g_repeatKeys[i].store(o.repeatKeys[i]);
     g_repeatMask.store(o.macros);
+    g_stopRepeatsOnSwitch.store(o.stopRepeatsOnSwitch);
     g_repeatSpeed.store(o.macroSpeed);
     g_fxDelayMs.store(o.fxDelayMs);
     g_useAttrOn.store(o.useAttr);
@@ -3282,7 +3288,7 @@ static DWORD g_activeRepeats[MACRO_COUNT]{};
 static DeferredSequence g_deferredSequences[2];
 
 static void CancelRobloxRepeats() {
-    if (!g_repeatMask.load() || !MacroInRoblox(MacroForeground())) return;
+    if (!g_stopRepeatsOnSwitch.load() || !g_repeatMask.load() || !MacroInRoblox(MacroForeground())) return;
     ++g_repeatGeneration;
     for (int i = 0; i < MACRO_COUNT; ++i) {
         if (!g_activeRepeats[i]) continue;
@@ -3611,6 +3617,7 @@ enum {
     KB_STATS_RESET,
     KB_MAC_0, KB_MAC_1, KB_MAC_2, KB_MAC_3, KB_MAC_4, KB_MAC_5, KB_MAC_6, KB_MAC_7, KB_MAC_8,
     KB_REPEAT_0, KB_REPEAT_LAST = KB_REPEAT_0 + MACRO_COUNT - 1,
+    KB_STOP_REPEATS_ON_SWITCH,
     KB_MSPD_0, KB_MSPD_1, KB_MSPD_2, KB_MKEY, KB_FXKEY, KB_FXWAIT, KB_SANGKEY, KB_FX_SWITCH, KB_SANG_SWITCH,
     KB_PROFILE_PICK, KB_PROFILE_CREATE, KB_PROFILE_SAVE, KB_PROFILE_DELETE,
     KB_CAPTURE_LEFT, KB_CAPTURE_CLEAR,
@@ -3829,6 +3836,10 @@ static RECT KbRect(int id) {
     }
     case KB_MSPD_0: case KB_MSPD_1: case KB_MSPD_2:
         return KbMSpdRect(id - KB_MSPD_0);
+    case KB_STOP_REPEATS_ON_SWITCH: {
+        const RECT slot = KbMacChipRect(MACRO_COUNT);
+        return { slot.right - KbPx(50), slot.top + KbPx(5), slot.right - KbPx(6), slot.bottom - KbPx(5) };
+    }
     case KB_FXKEY:        return { KbPx(KbFxPanelRight() - 110), KbPx(315), KbPx(KbFxPanelRight() - 12), KbPx(337) };
     case KB_SANGKEY:      return { KbPx(KbContentR() - 110), KbPx(315), KbPx(KbContentR() - 12), KbPx(337) };
     case KB_FX_SWITCH:   return { KbPx(KbFxPanelRight() - 64), KbPx(291), KbPx(KbFxPanelRight() - 12), KbPx(312) };
@@ -4025,6 +4036,7 @@ static bool KbTabDirty(int tab) {
     case 0: return g_kbPending != g_modeVk.load() || g_kbMask != g_modeMask.load() || g_kbOpts.hideKey != g_opts.hideKey ||
                    g_kbOpts.modeSwitchEnabled != g_opts.modeSwitchEnabled || g_kbOpts.includeOff != g_opts.includeOff;
     case 5: return g_kbOpts.macros != g_opts.macros || g_kbOpts.macroSpeed != g_opts.macroSpeed ||
+                   g_kbOpts.stopRepeatsOnSwitch != g_opts.stopRepeatsOnSwitch ||
                    g_kbOpts.repeatKeys != g_opts.repeatKeys ||
                    g_kbOpts.macroToggleKey != g_opts.macroToggleKey || g_kbOpts.macroConfig != g_opts.macroConfig ||
                    g_kbOpts.fxKey != g_opts.fxKey || g_kbOpts.fxDelayMs != g_opts.fxDelayMs || g_kbOpts.sangKey != g_opts.sangKey ||
@@ -4735,6 +4747,7 @@ static void KbPaint(HWND hwnd) {
                 const bool capture = g_kbCapturing && g_kbCapTarget == CAP_REPEAT && g_kbRepeatIndex == i;
                 KbFlagShape(g, id, capture, acc);
             }
+            KbFlagShape(g, KB_STOP_REPEATS_ON_SWITCH, g_kbOpts.stopRepeatsOnSwitch, acc);
             KbSegmentedShapes(g, MACRO_SPEED_COUNT, KbMSpdRect, g_kbOpts.macroSpeed, KB_MSPD_0, acc, accHi);
             {
                 RECT t = KbFxWaitTrack();
@@ -4925,9 +4938,14 @@ static void KbPaint(HWND hwnd) {
             KbText(dc, capture ? L"Recording" : ShortcutName(binding, ShortcutSecond(binding) != 0), KbRect(id), g_kbFontTiny,
                 capture ? accHi : KbMix(KB_TEXT_DIM, KB_TEXT, g_kbHot[id]), DT_CENTER);
         }
-        KbText(dc, L"Click the left label to toggle repeat. Click the shortcut to change what triggers it.",
+        KbText(dc, L"Click a macro label to toggle it or its shortcut to rebind. M1 and Desync Sang C run in Roblox only.",
             { KbPx(KbContentX() + 16), KbPx(238), KbPx(KbContentR() - 16), KbPx(252) }, g_kbFontTiny, KB_TEXT_FAINT, DT_LEFT);
-        KbText(dc, L"M1 and Desync Sang C run while Roblox is focused.",
+        const RECT stopSwitch = KbRect(KB_STOP_REPEATS_ON_SWITCH);
+        RECT stopLabel = KbMacChipRect(MACRO_COUNT);
+        stopLabel.right = stopSwitch.left - KbPx(6);
+        KbText(dc, L"Stop on switch", stopLabel, g_kbFontTiny, KB_TEXT_DIM, DT_CENTER);
+        KbFlagText(dc, KB_STOP_REPEATS_ON_SWITCH, g_kbOpts.stopRepeatsOnSwitch, accHi);
+        KbText(dc, L"In Roblox, Stop on switch ends held repeats on slot keys, scroll, or a new M1 repeat.",
             { KbPx(KbContentX() + 16), KbPx(252), KbPx(KbContentR() - 16), KbPx(266) }, g_kbFontTiny, KB_TEXT_FAINT, DT_LEFT);
         KbText(dc, L"SPEED", { KbPx(KbContentX() + 16), KbPx(294), KbPx(KbContentR() - 16), KbPx(310) }, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
         for (int i = 0; i < MACRO_SPEED_COUNT; i++) {
@@ -5520,6 +5538,7 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             else if (pressed == KB_SANGKEY) KbToggleCapture(hwnd, CAP_SANG);
             else if (pressed == KB_FX_SWITCH) KbToggleFlag(hwnd, g_kbOpts.fxEnabled);
             else if (pressed == KB_SANG_SWITCH) KbToggleFlag(hwnd, g_kbOpts.sangEnabled);
+            else if (pressed == KB_STOP_REPEATS_ON_SWITCH) KbToggleFlag(hwnd, g_kbOpts.stopRepeatsOnSwitch);
             else if (pressed == KB_PROFILE_PICK) KbPickMacroConfig(hwnd);
             else if (pressed >= KB_PROFILE_CREATE && pressed <= KB_PROFILE_DELETE) KbEditMacroConfig(hwnd, pressed);
             else if (pressed == KB_STATS_RESET) { ResetStats(); KbRepaint(hwnd); }
