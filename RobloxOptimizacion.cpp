@@ -303,7 +303,7 @@ constexpr UINT WM_APP_TRAY       = WM_APP + 3;
 constexpr UINT WM_APP_KEY_CAPTURED = WM_APP + 4;
 constexpr UINT WM_APP_REFRESH = WM_APP + 5;
 constexpr UINT WM_APP_FIRED = WM_APP + 6;
-constexpr UINT WM_APP_UPDATE_TIP = WM_APP + 7;
+constexpr UINT WM_APP_UPDATE_STATUS = WM_APP + 7;
 constexpr UINT WM_APP_UPDATE_READY = WM_APP + 8;
 constexpr UINT WM_APP_TOGGLE_TASKBAR = WM_APP + 9;
 constexpr UINT WM_APP_OPEN_SETTINGS = WM_APP + 10;
@@ -965,7 +965,7 @@ static bool HttpGetTextBounded(const std::wstring& host, const std::wstring& pat
     return result.first;
 }
 
-constexpr const wchar_t* APP_VERSION = L"1.0.11";
+constexpr const wchar_t* APP_VERSION = L"1.0.12";
 constexpr const wchar_t* UPDATE_API_HOST = L"api.github.com";
 constexpr const wchar_t* UPDATE_API_PATH = L"/repos/zxnkyzzzzz/metasoru/releases/latest";
 constexpr const char* UPDATE_URL_PREFIX = "https://github.com/zxnkyzzzzz/metasoru/releases/download/";
@@ -1123,7 +1123,7 @@ static bool SwapInUpdate(const std::wstring& self, std::wstring& err) {
     }
     DeleteFileW(old.c_str());
     if (!MoveFileExW(self.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        err = L"can't replace " + self;
+        err = L"couldn't replace MetaSoru.exe";
         return false;
     }
     if (!MoveFileExW(staged.c_str(), self.c_str(), 0)) {
@@ -1134,72 +1134,105 @@ static bool SwapInUpdate(const std::wstring& self, std::wstring& err) {
     return true;
 }
 
+enum class UpdatePhase { Idle, Checking, Current, Downloading, Ready, Waiting, Installing, RestartRequired, Updated, Failed };
+struct UpdateStatus {
+    UpdatePhase phase = UpdatePhase::Idle;
+    std::wstring message = std::wstring(L"Current version v") + APP_VERSION;
+    bool manual = false;
+};
 static std::mutex g_updateMutex;
-static std::wstring g_updateTip;
-static std::string g_stagedTag;
-static std::atomic<bool> g_updateBusy{ false };
-static std::atomic<bool> g_updateStaged{ false };
+static UpdateStatus g_updateStatus;
 
-static void PostUpdateTip(const std::wstring& s) {
+static UpdateStatus ReadUpdateStatus() {
+    std::lock_guard<std::mutex> lock(g_updateMutex);
+    return g_updateStatus;
+}
+static void SetUpdateStatus(UpdatePhase phase, std::wstring message) {
     {
         std::lock_guard<std::mutex> lock(g_updateMutex);
-        g_updateTip = s;
+        if (g_updateStatus.phase == phase && g_updateStatus.message == message) return;
+        g_updateStatus.phase = phase;
+        g_updateStatus.message = std::move(message);
     }
-    if (g_mainHwnd) PostMessageW(g_mainHwnd, WM_APP_UPDATE_TIP, 0, 0);
+    if (g_mainHwnd) PostMessageW(g_mainHwnd, WM_APP_UPDATE_STATUS, 0, 0);
 }
-static void RunUpdateCheck(bool manual) {
-    if (g_updateBusy.exchange(true)) {
-        if (manual) PostUpdateTip(L"Already checking for updates");
-        return;
+static bool UpdateReady(UpdatePhase phase) {
+    return phase == UpdatePhase::Ready || phase == UpdatePhase::Waiting;
+}
+static const wchar_t* UpdateButtonLabel(UpdatePhase phase) {
+    switch (phase) {
+    case UpdatePhase::Checking: return L"Checking...";
+    case UpdatePhase::Downloading: return L"Downloading...";
+    case UpdatePhase::Installing: return L"Installing...";
+    case UpdatePhase::Ready: case UpdatePhase::Waiting: return L"Install update";
+    case UpdatePhase::RestartRequired: return L"Restart needed";
+    default: return L"Check for updates";
     }
-    struct Release { ~Release() { g_updateBusy.store(false); } } release;
-    if (g_updateStaged.load()) {
-        if (manual && g_mainHwnd) PostMessageW(g_mainHwnd, WM_APP_UPDATE_READY, 0, 0);
-        return;
+}
+static bool BeginUpdateCheck(bool manual) {
+    bool start = false;
+    bool retryInstall = false;
+    {
+        std::lock_guard<std::mutex> lock(g_updateMutex);
+        const auto phase = g_updateStatus.phase;
+        if (phase == UpdatePhase::Idle || phase == UpdatePhase::Current || phase == UpdatePhase::Failed || phase == UpdatePhase::Updated) {
+            g_updateStatus = { UpdatePhase::Checking, L"Checking GitHub for updates...", manual };
+            start = true;
+        } else if (manual) {
+            g_updateStatus.manual = true;
+            retryInstall = UpdateReady(phase);
+        }
     }
-    if (manual) PostUpdateTip(L"Checking for updates...");
+    if (g_mainHwnd && (start || retryInstall))
+        PostMessageW(g_mainHwnd, start ? WM_APP_UPDATE_STATUS : WM_APP_UPDATE_READY, 0, 0);
+    return start;
+}
+static void RunUpdateCheck() try {
     UpdateInfo u = QueryLatestRelease(APP_VERSION);
     if (!u.ok) {
-        if (manual) PostUpdateTip(L"Update check failed\n" + u.error);
+        SetUpdateStatus(UpdatePhase::Failed, L"Update check failed (" + u.error + L").");
         return;
     }
     if (!u.newer) {
-        if (manual) PostUpdateTip(std::wstring(L"You're up to date\nv") + APP_VERSION);
+        SetUpdateStatus(UpdatePhase::Current, std::wstring(L"You're up to date (v") + APP_VERSION + L").");
         return;
     }
+    SetUpdateStatus(UpdatePhase::Downloading, L"Downloading MetaSoru " + std::wstring(u.tag.begin(), u.tag.end()) + L"...");
     std::wstring self = SelfPath(), err;
     std::string data;
     if (self.empty() || !DownloadUpdate(u, data, err)) {
-        if (manual) PostUpdateTip(L"Update failed\n" + (err.empty() ? std::wstring(L"can't find this exe") : err));
+        SetUpdateStatus(UpdatePhase::Failed, L"Update failed (" + (err.empty() ? std::wstring(L"can't locate MetaSoru.exe") : err) + L").");
         return;
     }
     if (!StageFile(self + L".new", data)) {
-        if (manual) PostUpdateTip(L"Update failed\ncan't write next to " + self);
+        SetUpdateStatus(UpdatePhase::Failed, L"Couldn't save the download beside MetaSoru.exe.");
         return;
     }
-    {
-        std::lock_guard<std::mutex> lock(g_updateMutex);
-        g_stagedTag = u.tag;
-    }
-    g_updateStaged.store(true);
+    SetUpdateStatus(UpdatePhase::Ready, L"Update downloaded.");
     if (g_mainHwnd) PostMessageW(g_mainHwnd, WM_APP_UPDATE_READY, 0, 0);
+} catch (const std::exception&) {
+    SetUpdateStatus(UpdatePhase::Failed, L"The update check couldn't finish. Try again.");
 }
-static void StartUpdateCheck(bool manual) {
-    std::thread([manual]() { RunUpdateCheck(manual); }).detach();
+static void StartUpdateCheck() {
+    if (!BeginUpdateCheck(true)) return;
+    try { std::thread(RunUpdateCheck).detach(); }
+    catch (const std::exception&) { SetUpdateStatus(UpdatePhase::Failed, L"The update check couldn't start. Try again."); }
 }
-static void UpdateLoop() {
-    std::this_thread::sleep_for(std::chrono::seconds(8));
+static void CleanPreviousUpdateFiles() {
     std::wstring self = SelfPath();
     if (!self.empty()) {
         DeleteFileW((self + L".old").c_str());
         DeleteFileW((self + L".new").c_str());
     }
+}
+static void UpdateLoop() {
+    std::this_thread::sleep_for(std::chrono::seconds(8));
     ULONGLONG last = 0;
     bool first = true;
     for (;;) {
         ULONGLONG now = GetTickCount64();
         if (g_autoUpdateOn.load() && (first || now - last >= UPDATE_CHECK_EVERY_MS)) {
-            RunUpdateCheck(false);
+            if (BeginUpdateCheck(false)) RunUpdateCheck();
             last = now;
             first = false;
         }
@@ -3796,6 +3829,7 @@ static int ModeCardBottom() {
     int rows = (ExtraCount(g_kbMask) + 8) / 8;
     return KbPx(248 + rows * 38);
 }
+static RECT KbAutoSoruNotice() { return KbCard(374, 438); }
 static RECT KbExtraRect(int index) {
     RECT key, mode;
     KbKeybindCards(key, mode);
@@ -3967,7 +4001,7 @@ static RECT KbRect(int id) {
     }
     case KB_SW_STATUS: return KbGenRow(0);
     case KB_SW_REMEMBER: return KbGenRow(1);
-    case KB_SW_UPDATE: return KbGenRow(2);
+    case KB_SW_UPDATE: return KbSwitchRect(2);
     case KB_CHECK_UPD: {
         RECT sw = KbSwitchRect(2);
         return { sw.left - KbPx(168), sw.top, sw.left - KbPx(10), sw.bottom };
@@ -4151,6 +4185,9 @@ static bool KbTabDirty(int tab) {
                    g_kbOpts.autoUpdate != g_opts.autoUpdate || g_kbOpts.accent != g_opts.accent;
     }
     return false;
+}
+static bool KbHasUnsavedSettings() {
+    return g_kbPending != g_modeVk.load() || g_kbMask != g_modeMask.load() || !OptsEqual(g_kbOpts, g_opts);
 }
 
 static void KbFlagShape(Gdiplus::Graphics& g, int id, bool enabled, COLORREF accent) {
@@ -4672,6 +4709,9 @@ static void KbPaint(HWND hwnd) {
             KbStrokeRound(g, keyCard, KB_RADIUS, KB_LINE, 200);
             KbFillRound(g, modeCard, KB_RADIUS, KB_CARD);
             KbStrokeRound(g, modeCard, KB_RADIUS, KB_LINE, 200);
+            const RECT notice = KbAutoSoruNotice();
+            KbFillRound(g, notice, KB_RADIUS, KbMix(KB_CARD, KB_WARN, 0.10f));
+            KbStrokeRound(g, notice, KB_RADIUS, KB_WARN, 210);
             face = { keyCard.left + KbPx(18), keyCard.top + KbPx(46), keyCard.left + KbPx(196), keyCard.bottom - KbPx(16) };
             KbFillRound(g, face, (float)KbPx(8), capMode ? KbMix(KB_CHIP, acc, 0.28f) : KB_CHIP);
             KbStrokeRound(g, face, (float)KbPx(8), capMode || isNew ? acc : KB_LINE, 220, capMode ? 1.5f : 1.0f);
@@ -4930,6 +4970,12 @@ static void KbPaint(HWND hwnd) {
         RECT keyCard, modeCard;
         KbKeybindCards(keyCard, modeCard);
         KbText(dc, L"Mode switch key", contentLbl, g_kbFontTitle, KB_TEXT, DT_LEFT);
+        const RECT notice = KbAutoSoruNotice();
+        const int noticeLeft = notice.left + KbPx(18), noticeRight = notice.right - KbPx(18);
+        KbText(dc, L"Before using Auto Soru", { noticeLeft, notice.top + KbPx(8), noticeRight, notice.top + KbPx(30) },
+            g_kbFontBtn, KB_WARN, DT_LEFT);
+        KbText(dc, L"Close other macro utilities and AutoHotkey scripts. They can interfere with Auto Soru.",
+            { noticeLeft, notice.top + KbPx(30), noticeRight, notice.bottom - KbPx(7) }, g_kbFontBtn, KB_TEXT, DT_LEFT);
         KbText(dc, L"Mode switch", { keyCard.left + KbPx(18), keyCard.top + KbPx(12), keyCard.right - KbPx(16), keyCard.top + KbPx(34) }, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
         KbText(dc, keyText, face, g_kbFontBtn, capMode ? accHi : g_kbOpts.modeSwitchEnabled ? KB_TEXT : KB_TEXT_DIM, DT_CENTER);
         KbFlagText(dc, KB_MODE_SWITCH, g_kbOpts.modeSwitchEnabled, accHi);
@@ -4986,6 +5032,9 @@ static void KbPaint(HWND hwnd) {
             KbMix(KB_TEXT_FAINT, accHi, g_kbHot[KB_TIMING_RESET]), DT_LEFT);
     } else if (tab == 3) {
         RECT r0 = KbGenRow(0), r1 = KbGenRow(1), r2 = KbGenRow(2);
+        const UpdateStatus update = ReadUpdateStatus();
+        const COLORREF updateColor = update.phase == UpdatePhase::Failed ? KB_ERROR :
+            update.phase == UpdatePhase::Waiting || update.phase == UpdatePhase::RestartRequired ? KB_WARN : KB_TEXT_DIM;
         KbText(dc, L"Status notices", { r0.left, r0.top + 4, KbSwitchRect(0).left - KbPx(10), r0.top + 22 }, g_kbFontBtn, KB_TEXT, DT_LEFT);
         KbText(dc, L"Tips when it starts and connects",
             { r0.left, r0.top + 22, KbSwitchRect(0).left - KbPx(10), r0.top + 36 }, g_kbFontTiny, KB_TEXT_FAINT, DT_LEFT);
@@ -4993,9 +5042,9 @@ static void KbPaint(HWND hwnd) {
         KbText(dc, L"Open this window where you left it",
             { r1.left, r1.top + 22, KbSwitchRect(1).left - KbPx(10), r1.top + 36 }, g_kbFontTiny, KB_TEXT_FAINT, DT_LEFT);
         KbText(dc, L"Auto update from GitHub", { r2.left, r2.top + 4, KbRect(KB_CHECK_UPD).left - KbPx(8), r2.top + 22 }, g_kbFontBtn, KB_TEXT, DT_LEFT);
-        KbText(dc, std::wstring(L"On for every copy (v") + APP_VERSION + L")",
-            { r2.left, r2.top + 22, KbRect(KB_CHECK_UPD).left - KbPx(8), r2.top + 36 }, g_kbFontTiny, KB_TEXT_FAINT, DT_LEFT);
-        KbText(dc, L"Check for updates", KbRect(KB_CHECK_UPD), g_kbFontTiny, KbMix(KB_TEXT, accHi, g_kbHot[KB_CHECK_UPD]), DT_CENTER);
+        KbText(dc, update.message,
+            { r2.left, r2.top + 22, KbRect(KB_CHECK_UPD).left - KbPx(8), r2.top + 36 }, g_kbFontTiny, updateColor, DT_LEFT);
+        KbText(dc, UpdateButtonLabel(update.phase), KbRect(KB_CHECK_UPD), g_kbFontTiny, KbMix(KB_TEXT, accHi, g_kbHot[KB_CHECK_UPD]), DT_CENTER);
         KbText(dc, L"THEME", { KbPx(KbContentX() + 16), KbPx(296), KbPx(KbContentR() - 16), KbPx(312) }, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
         KbText(dc, KB_ACCENTS[g_kbOpts.accent].name, { KbPx(KbContentX() + 180), KbPx(296), KbPx(KbContentR() - 16), KbPx(312) }, g_kbFontTiny, KB_TEXT_FAINT, DT_RIGHT);
         KbText(dc, L"Hide from taskbar", { KbPx(KbContentX() + 16), KbPx(384), KbPx(KbContentR() - 180), KbPx(416) }, g_kbFontBtn, KB_TEXT, DT_LEFT);
@@ -5516,8 +5565,8 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     case WM_APP_CHECK_UPDATE:
         if (g_kbTab != 3) KbSetTab(hwnd, 3);
         g_kbHot[KB_CHECK_UPD] = 1.0f;
+        StartUpdateCheck();
         KbRepaint(hwnd);
-        StartUpdateCheck(true);
         return 0;
     case WM_APP_SCREENSHOT_INPUT:
         if (g_kbCapturing && (unsigned)wp == g_captureSession.load()) {
@@ -5645,7 +5694,10 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             else if (pressed == KB_SW_STATUS) KbToggleSwitch(hwnd, 0);
             else if (pressed == KB_SW_REMEMBER) KbToggleSwitch(hwnd, 1);
             else if (pressed == KB_SW_UPDATE) KbToggleSwitch(hwnd, 2);
-            else if (pressed == KB_CHECK_UPD) StartUpdateCheck(true);
+            else if (pressed == KB_CHECK_UPD) {
+                StartUpdateCheck();
+                KbRepaint(hwnd);
+            }
             else if (pressed >= KB_ACC_0 && pressed <= KB_ACC_6) KbSetAccent(hwnd, pressed - KB_ACC_0);
             else if (pressed == KB_TIMING_RESET) KbResetTiming(hwnd);
             else if (pressed == KB_RESET) KbReset(hwnd);
@@ -5730,7 +5782,7 @@ static void SyncTaskbar() {
     if (g_mainHwnd) ShowWindow(g_mainHwnd, g_taskbarHidden ? SW_HIDE : SW_SHOWMINNOACTIVE);
 }
 
-static void OpenKeybindDialog(bool firstRun) {
+static void OpenKeybindDialog(bool firstRun, int initialTab = 0) {
     if (g_kbHwnd) {
         if (g_mainHwnd) ShowWindow(g_mainHwnd, SW_HIDE);
         if (IsIconic(g_kbHwnd)) ShowWindow(g_kbHwnd, SW_RESTORE);
@@ -5760,7 +5812,7 @@ static void OpenKeybindDialog(bool firstRun) {
     ReleaseDC(nullptr, screen);
 
     g_kbFirstRun = firstRun;
-    g_kbTab = 0;
+    g_kbTab = initialTab;
     g_kbPending = g_modeVk.load();
     g_kbCapturing = false;
     g_kbMask = g_modeMask.load();
@@ -6007,21 +6059,29 @@ static void DetectionLoop() {
 constexpr UINT_PTR TIMER_UPDATE_RETRY = 3;
 
 static void TryApplyUpdate() {
-    if (!g_updateStaged.load()) return;
+    const UpdateStatus update = ReadUpdateStatus();
+    if (!UpdateReady(update.phase)) return;
     DWORD pid = g_robloxPid.load();
     if (pid && RobloxIsForeground(pid)) {
+        SetUpdateStatus(UpdatePhase::Waiting, L"Update ready. It installs when you switch out of Roblox.");
+        SetTimer(g_mainHwnd, TIMER_UPDATE_RETRY, 15000, nullptr);
+        return;
+    }
+    if (g_kbHwnd && KbHasUnsavedSettings()) {
+        SetUpdateStatus(UpdatePhase::Waiting, L"Update ready. Save or cancel your settings to install.");
         SetTimer(g_mainHwnd, TIMER_UPDATE_RETRY, 15000, nullptr);
         return;
     }
     KillTimer(g_mainHwnd, TIMER_UPDATE_RETRY);
+    SetUpdateStatus(UpdatePhase::Installing, L"Installing the update. MetaSoru will restart.");
     std::wstring self = SelfPath(), err;
     if (self.empty() || !SwapInUpdate(self, err)) {
-        g_updateStaged.store(false);
         if (!self.empty()) DeleteFileW((self + L".new").c_str());
-        ShowTip(L"Update failed\n" + (err.empty() ? std::wstring(L"can't find this exe") : err), STATUS_TIP_MS * 2);
+        SetUpdateStatus(UpdatePhase::Failed, L"Update failed (" + (err.empty() ? std::wstring(L"can't locate MetaSoru.exe") : err) + L").");
         return;
     }
     std::wstring cmd = L"\"" + self + L"\" --updated";
+    if (update.manual) cmd += L" --show-update-result";
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi = {};
     if (CreateProcessW(self.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
@@ -6029,7 +6089,7 @@ static void TryApplyUpdate() {
         CloseHandle(pi.hProcess);
         DestroyWindow(g_mainHwnd);
     } else {
-        ShowTip(L"Updated. Restart MetaSoru to use the new version", STATUS_TIP_MS * 2);
+        SetUpdateStatus(UpdatePhase::RestartRequired, L"Update installed. Close and reopen MetaSoru to finish.");
     }
 }
 
@@ -6109,7 +6169,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (LOWORD(wp) == IDM_UPDATE) {
             if (!g_kbHwnd) OpenKeybindDialog(false);
             if (g_kbHwnd) PostMessageW(g_kbHwnd, WM_APP_CHECK_UPDATE, 0, 0);
-            else StartUpdateCheck(true);
+            else StartUpdateCheck();
         }
         else if (LOWORD(wp) == IDM_ATTR) {
             g_opts.useAttr = !g_opts.useAttr;
@@ -6130,15 +6190,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_FIRED:
         // The visible Stats tab refreshes on its own timer.
         return 0;
-    case WM_APP_UPDATE_TIP: {
-        std::wstring tip;
-        {
-            std::lock_guard<std::mutex> lock(g_updateMutex);
-            tip = g_updateTip;
-        }
-        ShowTip(tip, STATUS_TIP_MS * 2);
+    case WM_APP_UPDATE_STATUS:
+        if (g_kbHwnd) PostMessageW(g_kbHwnd, WM_APP_REFRESH, 0, 0);
         return 0;
-    }
     case WM_APP_UPDATE_READY:
         TryApplyUpdate();
         return 0;
@@ -6269,6 +6323,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     SetProcessDPIAware();
     ReplaceOldInstance();
     if (!license::Require(hInst)) return 0;
+    CleanPreviousUpdateFiles();
+    if (g_startupUpdated) SetUpdateStatus(UpdatePhase::Updated, std::wstring(L"Updated to v") + APP_VERSION + L".");
 
     if constexpr (VERBOSE) {
         AllocConsole();
@@ -6300,7 +6356,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     g_keyConfigured = LoadSettings();
     if (!g_mode.load()) g_mode.store(FirstMode(g_modeMask.load()));
     ResetStats();
-    OpenKeybindDialog(!g_keyConfigured);
+    const bool showUpdateResult = g_startupUpdated && wcsstr(cmdLine, L"--show-update-result");
+    OpenKeybindDialog(!g_keyConfigured, showUpdateResult ? 3 : 0);
 
     g_taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
     InitTooltip();
