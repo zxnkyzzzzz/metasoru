@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cwctype>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <string>
@@ -106,6 +107,11 @@ constexpr DWORD SOUND_DEDUPE_MS = 100;
 constexpr DWORD SORU_VK = 'R';
 constexpr ULONG_PTR SORU_INPUT_TAG = 0x53524F55;
 constexpr DWORD DEFAULT_MODE_VK = VK_CAPITAL;
+constexpr DWORD VK_NUMPAD_ENTER = 0x100;
+constexpr DWORD SHORTCUT_KEY_LIMIT = VK_NUMPAD_ENTER + 1;
+constexpr DWORD ShortcutFirst(DWORD shortcut) { return LOWORD(shortcut); }
+constexpr DWORD ShortcutSecond(DWORD shortcut) { return HIWORD(shortcut); }
+constexpr DWORD MakeShortcut(DWORD first, DWORD second) { return first | (second << 16); }
 constexpr UINT TIP_MS = 700;
 constexpr UINT STATUS_TIP_MS = 1500;
 constexpr uint64_t MAX_CHILDREN = 65536;
@@ -140,11 +146,18 @@ struct MacroKey { DWORD vk; const wchar_t* label; };
 constexpr MacroKey MACRO_KEYS[] = {
     { 'Z', L"Z" }, { 'X', L"X" }, { 'C', L"C" }, { 'V', L"V" },
     { 'F', L"F" }, { 'Y', L"Y" }, { VK_LBUTTON, L"M1" }, { 'R', L"R" },
+    { 'Q', L"Q" },
 };
 constexpr int MACRO_COUNT = (int)(sizeof(MACRO_KEYS) / sizeof(MACRO_KEYS[0]));
-static_assert(MACRO_COUNT == 8, "the Macros tab lays out exactly 8 keys");
 constexpr unsigned ALL_MACROS = (1u << MACRO_COUNT) - 1;
+constexpr std::array<DWORD, MACRO_COUNT> DefaultRepeatKeys() {
+    std::array<DWORD, MACRO_COUNT> keys{};
+    for (int i = 0; i < MACRO_COUNT; ++i) keys[i] = MACRO_KEYS[i].vk;
+    return keys;
+}
 enum MacroSpeed { MACRO_PACED, MACRO_FAST, MACRO_SUPER_FAST, MACRO_SPEED_COUNT };
+constexpr unsigned REPEAT_INDEX_BITS = 8;
+constexpr UINT_PTR REPEAT_INDEX_MASK = (1u << REPEAT_INDEX_BITS) - 1;
 
 struct Opts {
     int tipStyle = 0;
@@ -158,12 +171,18 @@ struct Opts {
     bool autoUpdate = true;
     int accent = 0;
     bool useAttr = true;
-    int hideKey = 0;
+    bool modeSwitchEnabled = true;
+    bool includeOff = true;
+    DWORD hideKey = 0;
     unsigned macros = 0;
+    std::array<DWORD, MACRO_COUNT> repeatKeys = DefaultRepeatKeys();
     int macroSpeed = MACRO_PACED;
     int macroConfig = -1;
     DWORD macroToggleKey = 0;
     DWORD fxKey = 0;
+    DWORD sangKey = 0;
+    bool fxEnabled = true;
+    bool sangEnabled = true;
     int fxDelayMs = RANGE_FX_MS.def;
 };
 static Opts g_opts;
@@ -195,6 +214,7 @@ static void ResetStats() {
     g_stats.start = GetTickCount();
 }
 static std::atomic<DWORD> g_modeVk{ DEFAULT_MODE_VK };
+static std::atomic<bool> g_modeSwitchEnabled{ true };
 static std::atomic<DWORD> g_hideVk{ 0 };
 static bool g_taskbarHidden = false;
 static bool g_keyConfigured = false;
@@ -238,8 +258,11 @@ static char ExtraLetter(unsigned mask, int index) {
 static std::wstring CycleText() {
     char letters[26];
     int n = AppendModes(letters, 26, g_modeMask.load());
-    std::wstring s = L"OFF";
-    for (int i = 0; i < n; i++) { s += L" -> "; s += (wchar_t)letters[i]; }
+    std::wstring s = g_opts.includeOff ? L"OFF" : L"";
+    for (int i = 0; i < n; i++) {
+        if (!s.empty()) s += L" -> ";
+        s += (wchar_t)letters[i];
+    }
     return s;
 }
 
@@ -287,7 +310,12 @@ static HWND g_mainHwnd = nullptr;
 static HWND g_kbHwnd = nullptr;
 static std::atomic<bool> g_kbIsFg{ false };
 static std::atomic<bool> g_kbCapturing{ false };
-static std::atomic<DWORD> g_macroToggleVk{ 0 }, g_fxVk{ 0 };
+static std::atomic<unsigned> g_captureSession{ 0 };
+static std::atomic<DWORD> g_macroToggleVk{ 0 }, g_fxVk{ 0 }, g_sangVk{ 0 };
+static std::atomic<bool> g_fxEnabled{ true }, g_sangEnabled{ true };
+static std::atomic<DWORD> g_repeatKeys[MACRO_COUNT];
+static std::atomic<unsigned> g_repeatMask{ 0 };
+static std::atomic<int> g_repeatSpeed{ MACRO_PACED };
 static std::atomic<int> g_fxDelayMs{ RANGE_FX_MS.def };
 static std::atomic<bool> g_profilePromptOpen{ false };
 static std::mutex g_statusMutex;
@@ -931,7 +959,7 @@ static bool HttpGetTextBounded(const std::wstring& host, const std::wstring& pat
     return result.first;
 }
 
-constexpr const wchar_t* APP_VERSION = L"1.0.7";
+constexpr const wchar_t* APP_VERSION = L"1.0.8";
 constexpr const wchar_t* UPDATE_API_HOST = L"api.github.com";
 constexpr const wchar_t* UPDATE_API_PATH = L"/repos/zxnkyzzzzz/metasoru/releases/latest";
 constexpr const char* UPDATE_URL_PREFIX = "https://github.com/zxnkyzzzzz/metasoru/releases/download/";
@@ -1310,24 +1338,28 @@ static bool IsModifierVk(DWORD vk) {
     }
     return false;
 }
-static bool IsScreenshotChord(DWORD vk) {
-    if (vk == VK_SNAPSHOT) return true;
-    const bool win = (GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000;
-    return win && vk == 'S';
+static bool IsShortcutKey(DWORD vk) {
+    return vk > 0 && vk < SHORTCUT_KEY_LIMIT && vk != 0xff && vk != VK_PACKET && vk != VK_PROCESSKEY;
 }
-static bool IsAllowedModeKey(DWORD vk) {
-    return vk > 0 && vk < 0xFF && vk != VK_PACKET && vk != SORU_VK && !IsModifierVk(vk)
-        && vk != VK_LBUTTON && vk != VK_RBUTTON;
+static bool IsShortcut(DWORD shortcut) {
+    const DWORD first = ShortcutFirst(shortcut), second = ShortcutSecond(shortcut);
+    return IsShortcutKey(first) && (!second || (IsShortcutKey(second) && first != second));
 }
-static bool IsAllowedMacroShortcut(DWORD vk, DWORD modeKey, DWORD hideKey) {
-    if (!IsAllowedModeKey(vk) || vk == VK_ESCAPE || vk == VK_BACK || vk == VK_PAUSE ||
-        vk == modeKey || vk == hideKey) return false;
-    for (const MacroKey& macro : MACRO_KEYS)
-        if (macro.vk == vk) return false;
-    return true;
-}
-static bool IsSideMouseKey(DWORD vk) { return vk == VK_XBUTTON1 || vk == VK_XBUTTON2; }
 static std::wstring KeyName(DWORD vk) {
+    switch (vk) {
+    case VK_NUMPAD_ENTER: return L"Numpad Enter";
+    case VK_LBUTTON: return L"Mouse 1";
+    case VK_RBUTTON: return L"Mouse 2";
+    case VK_MBUTTON: return L"Mouse 3";
+    case VK_LSHIFT: return L"Left Shift";
+    case VK_RSHIFT: return L"Right Shift";
+    case VK_LCONTROL: return L"Left Ctrl";
+    case VK_RCONTROL: return L"Right Ctrl";
+    case VK_LMENU: return L"Left Alt";
+    case VK_RMENU: return L"Right Alt";
+    case VK_LWIN: return L"Left Win";
+    case VK_RWIN: return L"Right Win";
+    }
     if (vk == VK_XBUTTON1) return L"Mouse 4";
     if (vk == VK_XBUTTON2) return L"Mouse 5";
     if (vk == VK_PAUSE) return L"Pause";
@@ -1342,22 +1374,39 @@ static std::wstring KeyName(DWORD vk) {
     swprintf(hex, 16, L"VK 0x%02X", (unsigned)vk);
     return hex;
 }
+static std::wstring ShortcutName(DWORD shortcut, bool compact = false) {
+    const auto label = [compact](DWORD key) {
+        if (compact) {
+            switch (key) {
+            case VK_LSHIFT: return std::wstring(L"L Shift");
+            case VK_RSHIFT: return std::wstring(L"R Shift");
+            case VK_LCONTROL: return std::wstring(L"L Ctrl");
+            case VK_RCONTROL: return std::wstring(L"R Ctrl");
+            case VK_LMENU: return std::wstring(L"L Alt");
+            case VK_RMENU: return std::wstring(L"R Alt");
+            case VK_LWIN: return std::wstring(L"L Win");
+            case VK_RWIN: return std::wstring(L"R Win");
+            case VK_LBUTTON: return std::wstring(L"M1");
+            case VK_RBUTTON: return std::wstring(L"M2");
+            case VK_MBUTTON: return std::wstring(L"M3");
+            case VK_XBUTTON1: return std::wstring(L"M4");
+            case VK_XBUTTON2: return std::wstring(L"M5");
+            case VK_NUMPAD_ENTER: return std::wstring(L"Num Enter");
+            }
+        }
+        return KeyName(key);
+    };
+    std::wstring name = label(ShortcutFirst(shortcut));
+    if (DWORD second = ShortcutSecond(shortcut)) name += L" + " + label(second);
+    return name;
+}
+static std::wstring ModeKeyStatus() {
+    return g_opts.modeSwitchEnabled ? L"Mode key: " + ShortcutName(g_modeVk.load()) : L"Mode key disabled";
+}
 static std::wstring SettingsPath() {
     std::wstring dir = GetCacheDir();
     return dir.empty() ? L"" : dir + L"\\settings.cfg";
 }
-static bool IsTypingKey(DWORD vk) {
-    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return true;
-    switch (vk) {
-    case VK_SPACE: case VK_RETURN: case VK_TAB: case VK_BACK: case VK_ESCAPE:
-    case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN:
-    case VK_OEM_1: case VK_OEM_2: case VK_OEM_3: case VK_OEM_4: case VK_OEM_5: case VK_OEM_6: case VK_OEM_7:
-    case VK_OEM_PLUS: case VK_OEM_COMMA: case VK_OEM_MINUS: case VK_OEM_PERIOD:
-        return true;
-    }
-    return false;
-}
-
 struct MacroConfig {
     std::wstring name;
     unsigned macros;
@@ -1416,6 +1465,8 @@ static std::string SerializeSettings(DWORD vk, unsigned mask, const Opts& o, con
     char modeChars[26];
     std::string modes(modeChars, modeChars + AppendModes(modeChars, 26, mask));
     std::string s = "ModeKey=" + std::to_string(vk) + "\nModes=" + modes +
+        "\nModeSwitchEnabled=" + (o.modeSwitchEnabled ? "1" : "0") +
+        "\nIncludeOff=" + (o.includeOff ? "1" : "0") +
         "\nMode=" + std::to_string((int)g_mode.load()) +
         "\nTipStyle=" + std::to_string(o.tipStyle) + "\nTipMs=" + std::to_string(o.tipMs) +
         "\nIndicator=" + std::to_string(o.indicator) + "\nRWindow=" + std::to_string(o.rWindowMs) +
@@ -1426,7 +1477,12 @@ static std::string SerializeSettings(DWORD vk, unsigned mask, const Opts& o, con
         "\nMacros=" + std::to_string(o.macros) + "\nMacroSpeed=" + std::to_string(o.macroSpeed) +
         "\nMacroToggleKey=" + std::to_string(o.macroToggleKey) +
         "\nFxKey=" + std::to_string(o.fxKey) +
+        "\nSangKey=" + std::to_string(o.sangKey) +
+        "\nFxEnabled=" + (o.fxEnabled ? "1" : "0") +
+        "\nSangEnabled=" + (o.sangEnabled ? "1" : "0") +
         "\nFxDelay=" + std::to_string(o.fxDelayMs) + "\n";
+    for (int i = 0; i < MACRO_COUNT; ++i)
+        s += "RepeatKey" + std::to_string(i) + "=" + std::to_string(o.repeatKeys[i]) + "\n";
     if (o.rememberPos && g_winX != INT_MIN && g_winY != INT_MIN)
         s += "WinX=" + std::to_string(g_winX) + "\nWinY=" + std::to_string(g_winY) + "\n";
     if (!configs.empty()) {
@@ -1441,7 +1497,11 @@ static bool OptsEqual(const Opts& a, const Opts& b) {
     return a.tipStyle == b.tipStyle && a.tipMs == b.tipMs && a.indicator == b.indicator && a.rWindowMs == b.rWindowMs &&
            a.matchMs == b.matchMs && a.cooldownMs == b.cooldownMs && a.statusTip == b.statusTip &&
            a.rememberPos == b.rememberPos && a.autoUpdate == b.autoUpdate && a.accent == b.accent && a.useAttr == b.useAttr && a.hideKey == b.hideKey &&
-           a.macros == b.macros && a.macroSpeed == b.macroSpeed && a.macroToggleKey == b.macroToggleKey && a.fxKey == b.fxKey && a.fxDelayMs == b.fxDelayMs && a.macroConfig == b.macroConfig;
+           a.modeSwitchEnabled == b.modeSwitchEnabled && a.includeOff == b.includeOff &&
+           a.macros == b.macros && a.macroSpeed == b.macroSpeed && a.macroToggleKey == b.macroToggleKey && a.fxKey == b.fxKey && a.sangKey == b.sangKey &&
+           a.fxEnabled == b.fxEnabled && a.sangEnabled == b.sangEnabled &&
+           a.repeatKeys == b.repeatKeys &&
+           a.fxDelayMs == b.fxDelayMs && a.macroConfig == b.macroConfig;
 }
 static bool ParseInt(const std::string& body, const char* key, long& v) {
     size_t p = body.find(key);
@@ -1467,7 +1527,7 @@ static bool ParseSettings(const std::string& body, DWORD& vk, unsigned& mask, ch
     size_t p = body.find("ModeKey=");
     if (p == std::string::npos) return false;
     DWORD k = (DWORD)strtoul(body.c_str() + p + 8, nullptr, 10);
-    if (!IsAllowedModeKey(k)) return false;
+    if (!IsShortcut(k)) return false;
     vk = k;
     mask = ALL_MODES;
     size_t m = body.find("Modes=");
@@ -1492,6 +1552,10 @@ static bool ParseSettings(const std::string& body, DWORD& vk, unsigned& mask, ch
     o.rememberPos = ParseFlag(body, "RememberPos=", o.rememberPos);
     o.autoUpdate = true;
     o.useAttr = ParseFlag(body, "UseAttr=", o.useAttr);
+    o.modeSwitchEnabled = ParseFlag(body, "\nModeSwitchEnabled=", o.modeSwitchEnabled);
+    o.includeOff = ParseFlag(body, "\nIncludeOff=", o.includeOff);
+    o.fxEnabled = ParseFlag(body, "\nFxEnabled=", o.fxEnabled);
+    o.sangEnabled = ParseFlag(body, "\nSangEnabled=", o.sangEnabled);
     long v = 0;
     if (ParseInt(body, "TipStyle=", v) && v >= 0 && v < TIP_STYLES) o.tipStyle = (int)v;
     if (ParseInt(body, "Indicator=", v) && v >= 0 && v < IND_CHOICES) o.indicator = (int)v;
@@ -1500,13 +1564,23 @@ static bool ParseSettings(const std::string& body, DWORD& vk, unsigned& mask, ch
         if (!ParseInt(body, "AccentN=", accentN) && v >= 2) v++;
         if (v < ACCENT_COUNT) o.accent = (int)v;
     }
-    if (ParseInt(body, "HideKey=", v) && v >= 0 && v < 0xFF) o.hideKey = (int)v;
     if (ParseInt(body, "Macros=", v) && v >= 0 && v <= (long)ALL_MACROS) o.macros = (unsigned)v;
     if (ParseInt(body, "MacroSpeed=", v) && v >= MACRO_PACED && v < MACRO_SPEED_COUNT) o.macroSpeed = (int)v;
-    if (ParseInt(body, "MacroToggleKey=", v) && v > 0 && v < 0xFF &&
-        IsAllowedMacroShortcut((DWORD)v, vk, (DWORD)o.hideKey)) o.macroToggleKey = (DWORD)v;
-    if (ParseInt(body, "\nFxKey=", v) && v > 0 && v < 0xFF && (DWORD)v != o.macroToggleKey &&
-        IsAllowedMacroShortcut((DWORD)v, vk, (DWORD)o.hideKey)) o.fxKey = (DWORD)v;
+    const auto readKey = [&](const char* name, DWORD& slot) {
+        long value = 0;
+        if (!ParseInt(body, name, value) || value <= 0) return;
+        const DWORD binding = (DWORD)value;
+        if (IsShortcut(binding) && binding != vk && binding != o.hideKey && binding != o.macroToggleKey &&
+            binding != o.fxKey && binding != o.sangKey) slot = binding;
+    };
+    readKey("\nHideKey=", o.hideKey);
+    readKey("\nMacroToggleKey=", o.macroToggleKey);
+    readKey("\nFxKey=", o.fxKey);
+    readKey("\nSangKey=", o.sangKey);
+    for (int i = 0; i < MACRO_COUNT; ++i) {
+        const auto key = "\nRepeatKey" + std::to_string(i) + "=";
+        if (ParseInt(body, key.c_str(), v) && v > 0 && IsShortcut((DWORD)v)) o.repeatKeys[i] = (DWORD)v;
+    }
     o.fxDelayMs = ParseRanged(body, "\nFxDelay=", RANGE_FX_MS);
     if (ParseInt(body, "\nMacroConfigIndex=", v) && v >= 0 && v < MAX_MACRO_CONFIGS) o.macroConfig = (int)v;
     o.tipMs = ParseRanged(body, "TipMs=", RANGE_TIP_MS);
@@ -1521,12 +1595,19 @@ static void ParseWindowPos(const std::string& body, int& x, int& y) {
     else { x = INT_MIN; y = INT_MIN; }
 }
 static void SyncTiming(const Opts& o) {
+    g_modeSwitchEnabled.store(o.modeSwitchEnabled);
     g_rWindowMs.store(o.rWindowMs);
     g_matchMs.store(o.matchMs);
     g_cooldownMs.store(o.cooldownMs);
     g_autoUpdateOn.store(o.autoUpdate);
     g_macroToggleVk.store(o.macroToggleKey);
     g_fxVk.store(o.fxKey);
+    g_sangVk.store(o.sangKey);
+    g_fxEnabled.store(o.fxEnabled);
+    g_sangEnabled.store(o.sangEnabled);
+    for (int i = 0; i < MACRO_COUNT; ++i) g_repeatKeys[i].store(o.repeatKeys[i]);
+    g_repeatMask.store(o.macros);
+    g_repeatSpeed.store(o.macroSpeed);
     g_fxDelayMs.store(o.fxDelayMs);
     g_useAttrOn.store(o.useAttr);
 }
@@ -2230,7 +2311,7 @@ constexpr int IDR_ART_VIOLET = 205;
 static void UpdateTray(DWORD action) {
     std::string mode = ModeName(g_mode.load());
     std::wstring tip = L"MetaSoru - Mode: " + std::wstring(mode.begin(), mode.end()) +
-        L"\nKey: " + KeyName(g_modeVk.load()) + L"\n" + GetStatus();
+        L"\n" + ModeKeyStatus() + L"\n" + GetStatus();
     wcsncpy_s(g_nid.szTip, tip.c_str(), _TRUNCATE);
     Shell_NotifyIconW(action, &g_nid);
 }
@@ -2660,14 +2741,13 @@ static void IndicatorPreview(int corner, char mode, int accent) {
     IndicatorSet(corner, mode, accent);
 }
 
-static char NextMode(char cur, unsigned mask) {
-    char order[27];
-    int n = 0;
-    order[n++] = 0;
-    n += AppendModes(order + 1, 26, mask);
-    int idx = 0;
-    for (int i = 0; i < n; i++) if (order[i] == cur) { idx = i; break; }
-    return n ? order[(idx + 1) % n] : 0;
+static char NextMode(char cur, unsigned mask, bool includeOff) {
+    char order[27]{};
+    const int first = includeOff ? 1 : 0;
+    const int n = first + AppendModes(order + first, 26, mask);
+    for (int i = 0; i < n; i++)
+        if (order[i] == cur) return order[(i + 1) % n];
+    return order[first];
 }
 static void AnnounceMode(char next) {
     g_mode.store(next);
@@ -2679,10 +2759,9 @@ static void AnnounceMode(char next) {
     if (g_kbHwnd) PostMessageW(g_kbHwnd, WM_APP_REFRESH, 0, 0);
 }
 static void CycleMode() {
-    AnnounceMode(NextMode(g_mode.load(), g_modeMask.load()));
+    if (g_modeSwitchEnabled.load()) AnnounceMode(NextMode(g_mode.load(), g_modeMask.load(), g_opts.includeOff));
 }
 
-static DWORD g_modeKeyHeld = 0, g_hideKeyHeld = 0;
 static DWORD g_soruScan = 0;
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
@@ -2697,16 +2776,17 @@ constexpr std::chrono::milliseconds MACRO_BURST_GAP{ 16 };
 constexpr ULONG_PTR MACRO_INPUT_TAG = 0x4D534D43;
 constexpr int MACRO_BURST_TAPS = 3;
 
-// A macro never holds a key. Every injection is a down+up pair in one SendInput,
+// Repeat macros use a down+up pair in one SendInput for each tap,
 // and only the key the player chose to macro is swallowed. Every other key is
 // passed through, so other moves still work. Keyboard macros run in any
 // foreground app. M1 runs only while Roblox is the foreground window.
-// Macro state lives on the main thread.
+// Repeat and sequence timing state lives on the macro thread.
 struct HeldMacro {
     bool held = false;      // physical key/button is still down
     bool take = false;      // we swallowed the physical press for this hold
     HWND window = nullptr;
     bool down = false;      // true only if a tap was cut off mid-send
+    unsigned generation = 0;
     MacroClock::time_point nextEdge{};
 };
 static HeldMacro g_heldMacros[MACRO_COUNT];
@@ -2716,17 +2796,42 @@ static HANDLE g_macroThread = nullptr;
 static HANDLE g_macroReady = nullptr;
 static std::atomic<bool> g_macroAsync{ false };
 static std::atomic<uint8_t> g_macroSwallow[MACRO_COUNT]{};
+static std::atomic<unsigned> g_repeatGeneration{ 1 };
 constexpr UINT WM_MACRO_DOWN = WM_APP + 40;
 constexpr UINT WM_MACRO_UP = WM_APP + 41;
 constexpr UINT WM_MACRO_HALT = WM_APP + 42;
 constexpr UINT WM_MACRO_FX = WM_APP + 43;
+constexpr UINT WM_MACRO_SANG = WM_APP + 44;
+constexpr DWORD SHORTCUT_RELEASED = 0x80000000u;
+constexpr std::chrono::milliseconds SANG_HOLD{ 28 }, SANG_GAP{ 18 };
+enum class SangEdge { Press, Release, Tap };
+struct SangStep { DWORD vk; SangEdge edge; std::chrono::milliseconds delay; };
+constexpr SangStep SANG_STEPS[] = {
+    { VK_LBUTTON, SangEdge::Press, SANG_HOLD }, { VK_LBUTTON, SangEdge::Release, SANG_GAP },
+    { VK_LBUTTON, SangEdge::Press, SANG_HOLD }, { VK_LBUTTON, SangEdge::Release, SANG_GAP },
+    { '1', SangEdge::Tap, SANG_GAP },
+    { 'C', SangEdge::Press, SANG_HOLD }, { 'C', SangEdge::Release, SANG_GAP },
+    { 'C', SangEdge::Press, SANG_HOLD }, { 'C', SangEdge::Release, {} },
+};
+struct SangRun {
+    HWND window = nullptr;
+    DWORD trigger = 0, held = 0;
+    size_t index = 0;
+    MacroClock::time_point next{};
+};
+static SangRun g_sang;
 static HWND g_fxWindow = nullptr;
+static DWORD g_fxTrigger = 0;
 static MacroClock::time_point g_fxNext{};
+struct SequenceRequest {
+    DWORD binding = 0;
+    HWND window = nullptr;
+    MacroClock::time_point next{}, deadline{};
+};
+static SequenceRequest g_sequenceRequests[2];
 static HHOOK g_mouseHook = nullptr;
 static HINSTANCE g_hookInst = nullptr;
 static std::atomic<bool> g_macrosPaused{ false };
-static DWORD g_macroToggleHeld = 0, g_fxHeld = 0;
-static bool g_sideCaptured[2]{};
 static HWND g_macroFgOverride = nullptr;
 static UINT (WINAPI *g_sendInput)(UINT, LPINPUT, int) = &SendInput;
 
@@ -2753,17 +2858,8 @@ static bool MacroModifiersDown() {
     return (GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_MENU) |
             GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000;
 }
-static bool TrackMacroToggleKey(DWORD vk, bool down) {
-    if (g_macroToggleHeld && vk == g_macroToggleHeld) {
-        if (!down) g_macroToggleHeld = 0;
-        return true;
-    }
-    if (!down || vk != g_macroToggleVk.load() || !g_mainHwnd ||
-        MacroModifiersDown() || (GetAsyncKeyState(VK_SHIFT) & 0x8000) ||
-        (g_kbHwnd && GetForegroundWindow() == g_kbHwnd)) return false;
-    if (!PostMessageW(g_mainHwnd, WM_APP_TOGGLE_MACROS, 0, 0)) return false;
-    g_macroToggleHeld = vk;
-    return true;
+static bool SequenceModifiersDown() {
+    return MacroModifiersDown() || (GetAsyncKeyState(VK_SHIFT) & 0x8000);
 }
 // Any other program's window. Our own settings window is never a macro target.
 static bool IsMacroWindow(HWND window) {
@@ -2790,8 +2886,8 @@ static bool MacroTargetOk(DWORD vk, HWND window) {
     return true;
 }
 static bool MacroEnabled(int index) {
-    const DWORD vk = MACRO_KEYS[index].vk;
-    return !g_macrosPaused && (g_opts.macros & (1u << index)) && vk != g_modeVk.load() && vk != g_hideVk.load();
+    const unsigned mask = g_macroAsync.load(std::memory_order_relaxed) ? g_repeatMask.load() : g_opts.macros;
+    return !g_macrosPaused && (mask & (1u << index));
 }
 static INPUT MacroInput(DWORD vk, bool release) {
     INPUT input{};
@@ -2808,9 +2904,9 @@ static INPUT MacroInput(DWORD vk, bool release) {
     }
     return input;
 }
-static std::chrono::milliseconds MacroGap() {
-    if (g_opts.macroSpeed == MACRO_SUPER_FAST) return MACRO_BURST_GAP;
-    if (g_opts.macroSpeed == MACRO_FAST) return MACRO_FAST_PRESS_TIME + MACRO_FAST_RELEASE_TIME;
+static std::chrono::milliseconds MacroGap(int speed) {
+    if (speed == MACRO_SUPER_FAST) return MACRO_BURST_GAP;
+    if (speed == MACRO_FAST) return MACRO_FAST_PRESS_TIME + MACRO_FAST_RELEASE_TIME;
     return MACRO_PRESS_TIME + MACRO_RELEASE_TIME;
 }
 static void ReleaseMacroKey(DWORD vk) {
@@ -2830,8 +2926,17 @@ static void StopMacro(HeldMacro& state, DWORD vk) {
     state.down = false;
     state.window = nullptr;   // held/take stay set so the physical release is still swallowed
 }
+static void StopSang() {
+    if (g_sang.held) ReleaseMacroKey(g_sang.held);
+    g_sang = {};
+}
+static bool SangUsesRepeatKey(DWORD vk) {
+    return g_sang.window && (vk == VK_LBUTTON || vk == 'C');
+}
 static void StopMacroRepeats() {
     g_fxWindow = nullptr;
+    for (SequenceRequest& request : g_sequenceRequests) request = {};
+    StopSang();
     if (g_macroTimer) CancelWaitableTimer(g_macroTimer);
     for (int i = 0; i < MACRO_COUNT; ++i) {
         StopMacro(g_heldMacros[i], MACRO_KEYS[i].vk);
@@ -2839,7 +2944,12 @@ static void StopMacroRepeats() {
     }
 }
 static bool SendMacroStep(HeldMacro& state, DWORD vk) {
-    const int taps = g_opts.macroSpeed == MACRO_SUPER_FAST ? MACRO_BURST_TAPS : 1;
+    if (g_macroAsync.load(std::memory_order_relaxed) && state.generation != g_repeatGeneration.load()) {
+        StopMacro(state, vk);
+        return false;
+    }
+    const int speed = g_macroAsync.load(std::memory_order_relaxed) ? g_repeatSpeed.load() : g_opts.macroSpeed;
+    const int taps = speed == MACRO_SUPER_FAST ? MACRO_BURST_TAPS : 1;
     INPUT inputs[MACRO_BURST_TAPS * 2];
     for (int k = 0; k < taps; ++k) {
         inputs[k * 2] = MacroInput(vk, false);
@@ -2854,16 +2964,14 @@ static bool SendMacroStep(HeldMacro& state, DWORD vk) {
         return false;
     }
     state.down = false;
-    state.nextEdge = MacroClock::now() + MacroGap();
+    state.nextEdge = MacroClock::now() + MacroGap(speed);
     return true;
 }
 // The hook only decides whether to swallow. Sending the tap happens on the macro
 // thread, because SendInput inside a low-level hook stalls every key on the machine.
-static bool TrackMacroAsync(DWORD vk, bool down, const POINT* pointer) {
-    int index = -1;
-    for (int i = 0; i < MACRO_COUNT; ++i)
-        if (MACRO_KEYS[i].vk == vk) { index = i; break; }
+static bool TrackMacroAsync(int index, bool down) {
     if (index < 0 || !g_macroThreadId) return false;
+    const DWORD vk = MACRO_KEYS[index].vk;
     if (!down) {
         if (!g_macroSwallow[index].exchange(0)) return false;
         PostThreadMessageW(g_macroThreadId, WM_MACRO_UP, (WPARAM)index, 0);
@@ -2873,9 +2981,11 @@ static bool TrackMacroAsync(DWORD vk, bool down, const POINT* pointer) {
     if (!MacroEnabled(index) || MacroModifiersDown()) return false;
     const HWND foreground = MacroForeground();
     if (!MacroTargetOk(vk, foreground)) return false;
-    if (pointer && GetAncestor(WindowFromPoint(*pointer), GA_ROOT) != foreground) return false;
+    POINT cursor{};
+    if (vk == VK_LBUTTON && (!GetCursorPos(&cursor) || GetAncestor(WindowFromPoint(cursor), GA_ROOT) != foreground)) return false;
     g_macroSwallow[index].store(1);
-    if (!PostThreadMessageW(g_macroThreadId, WM_MACRO_DOWN, (WPARAM)index, (LPARAM)foreground)) {
+    const WPARAM start = ((WPARAM)g_repeatGeneration.load() << REPEAT_INDEX_BITS) | (WPARAM)index;
+    if (!PostThreadMessageW(g_macroThreadId, WM_MACRO_DOWN, start, (LPARAM)foreground)) {
         g_macroSwallow[index].store(0);
         return false;
     }
@@ -2884,8 +2994,6 @@ static bool TrackMacroAsync(DWORD vk, bool down, const POINT* pointer) {
 // Returns true when the hook must swallow this physical event.
 // Only the macro key itself is swallowed, and only while that macro is running.
 static bool TrackMacro(DWORD vk, bool down, const POINT* pointer = nullptr) {
-    if (g_macroAsync.load(std::memory_order_relaxed))
-        return TrackMacroAsync(vk, down, pointer);
     for (int i = 0; i < MACRO_COUNT; ++i) {
         if (MACRO_KEYS[i].vk != vk) continue;
         HeldMacro& state = g_heldMacros[i];
@@ -2916,45 +3024,99 @@ static bool TrackMacro(DWORD vk, bool down, const POINT* pointer = nullptr) {
 }
 static void ScheduleNextMacroTick() {
     auto next = g_fxWindow ? g_fxNext : MacroClock::time_point::max();
+    if (g_sang.window) next = std::min(next, g_sang.next);
+    for (const SequenceRequest& request : g_sequenceRequests)
+        if (request.window) next = std::min(next, request.next);
     for (const HeldMacro& state : g_heldMacros)
         if (state.window) next = std::min(next, state.nextEdge);
     if (next != MacroClock::time_point::max()) ScheduleMacroTick(next);
 }
 static void StartFx(DWORD trigger, HWND target) {
-    if (g_fxWindow || !g_macroTimer || g_macrosPaused || g_fxVk.load() != trigger ||
-        target != MacroForeground() || !IsMacroWindow(target) || MacroModifiersDown()) return;
+    if (g_fxWindow || !g_macroTimer || !g_fxEnabled.load() || g_macrosPaused || g_fxVk.load() != trigger ||
+        target != MacroForeground() || !IsMacroWindow(target) || SequenceModifiersDown()) return;
     if (!SendMacroTap('F')) return;
     g_fxWindow = target;
+    g_fxTrigger = trigger;
     int wait = g_fxDelayMs.load();
     if (wait < RANGE_FX_MS.lo) wait = RANGE_FX_MS.lo;
     if (wait > RANGE_FX_MS.hi) wait = RANGE_FX_MS.hi;
     g_fxNext = MacroClock::now() + std::chrono::milliseconds(wait);
     ScheduleNextMacroTick();
 }
-static bool TrackFxKey(DWORD vk, bool down) {
-    if (!vk) return false;
-    if (g_fxHeld == vk) {
-        if (!down) g_fxHeld = 0;
-        return true;
+static bool CursorOverMacroTarget(HWND window) {
+    POINT cursor{};
+    return GetCursorPos(&cursor) && GetAncestor(WindowFromPoint(cursor), GA_ROOT) == window;
+}
+static void AdvanceSang(HWND foreground, bool modifiers, MacroClock::time_point now) {
+    if (g_sang.window != foreground || modifiers || !g_sangEnabled.load() || g_macrosPaused ||
+        g_sang.trigger != g_sangVk.load() || !MacroTargetOk(VK_LBUTTON, foreground)) {
+        StopSang();
+        return;
     }
-    if (!down || vk != g_fxVk.load() || g_macrosPaused || !g_macroAsync.load() ||
-        MacroModifiersDown() || (GetAsyncKeyState(VK_SHIFT) & 0x8000)) return false;
-    const HWND target = MacroForeground();
-    if (!IsMacroWindow(target) || !PostThreadMessageW(g_macroThreadId, WM_MACRO_FX, vk, (LPARAM)target)) return false;
-    g_fxHeld = vk;
-    return true;
+    if (now < g_sang.next) return;
+    const SangStep& step = SANG_STEPS[g_sang.index];
+    if (step.vk == VK_LBUTTON && step.edge == SangEdge::Press && !CursorOverMacroTarget(foreground)) {
+        StopSang();
+        return;
+    }
+    if (step.edge == SangEdge::Tap) {
+        if (!SendMacroTap(step.vk)) { StopSang(); return; }
+    } else {
+        const bool up = step.edge == SangEdge::Release;
+        INPUT input = MacroInput(step.vk, up);
+        if (MacroSend(1, &input) != 1) { StopSang(); return; }
+        g_sang.held = up ? 0 : step.vk;
+    }
+    if (++g_sang.index == _countof(SANG_STEPS)) g_sang = {};
+    else g_sang.next = MacroClock::now() + step.delay;
+}
+static void StartSang(DWORD trigger, HWND target) {
+    if (g_sang.window || !g_macroTimer || !g_sangEnabled.load() || trigger != g_sangVk.load() ||
+        SequenceModifiersDown() ||
+        ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState('C')) & 0x8000)) return;
+    g_sang = { target, trigger };
+    AdvanceSang(MacroForeground(), MacroModifiersDown(), MacroClock::now());
+    ScheduleNextMacroTick();
+}
+static void StartSequence(bool sang, DWORD binding, HWND target) {
+    if (sang) StartSang(binding, target);
+    else StartFx(binding, target);
+}
+static void QueueSequence(bool sang, DWORD binding, HWND target) {
+    if (!(binding & SHORTCUT_RELEASED)) {
+        StartSequence(sang, binding, target);
+        return;
+    }
+    // The low-level keyboard hook runs before Windows publishes the key-up state.
+    const auto now = MacroClock::now();
+    g_sequenceRequests[sang] = { binding & ~SHORTCUT_RELEASED, target, now + std::chrono::milliseconds(4),
+                                 now + std::chrono::milliseconds(100) };
+    ScheduleNextMacroTick();
 }
 static void TickMacros() {
     const HWND foreground = MacroForeground();
     const bool modifiers = MacroModifiersDown();
     const auto now = MacroClock::now();
+    for (int i = 0; i < 2; ++i) {
+        SequenceRequest& request = g_sequenceRequests[i];
+        if (!request.window || now < request.next) continue;
+        if (request.window != foreground || now >= request.deadline) request = {};
+        else if (SequenceModifiersDown()) request.next = now + std::chrono::milliseconds(4);
+        else {
+            const SequenceRequest ready = request;
+            request = {};
+            StartSequence(i != 0, ready.binding, ready.window);
+        }
+    }
     if (g_fxWindow) {
-        if (g_fxWindow != foreground || modifiers || g_macrosPaused) g_fxWindow = nullptr;
+        if (g_fxWindow != foreground || modifiers || g_fxTrigger != g_fxVk.load() || !g_fxEnabled.load() || g_macrosPaused)
+            g_fxWindow = nullptr;
         else if (now >= g_fxNext) {
             g_fxWindow = nullptr;
             SendMacroTap('X');
         }
     }
+    if (g_sang.window) AdvanceSang(foreground, modifiers, now);
     for (int i = 0; i < MACRO_COUNT; ++i) {
         HeldMacro& state = g_heldMacros[i];
         if (!state.window) continue;
@@ -2974,8 +3136,8 @@ static void TickMacros() {
                 continue;
             }
         }
-        if (state.nextEdge > now) continue;
-        SendMacroStep(state, vk);
+        if (SangUsesRepeatKey(vk)) state.nextEdge = g_sang.next;
+        else if (state.nextEdge <= now) SendMacroStep(state, vk);
     }
     ScheduleNextMacroTick();
 }
@@ -3104,85 +3266,238 @@ static int RunMacroSelfTest() {
 }
 
 
-static bool TrackModeOrHide(DWORD vk, bool down) {
-    if (!vk) return false;
-    const bool hiding = g_hideKeyHeld == vk;
-    const bool cycling = g_modeKeyHeld == vk;
-    const bool side = IsSideMouseKey(vk);
+enum ShortcutAction { SHORTCUT_MODE, SHORTCUT_HIDE, SHORTCUT_PAUSE, SHORTCUT_FX, SHORTCUT_SANG, SHORTCUT_REPEAT };
+struct ShortcutMatch { DWORD binding = 0; int action = 0; };
+struct InputKeyState {
+    uint64_t order = 0;
+    bool swallowed = false;
+    bool delayedModifier = false;
+    bool modifierUsed = false;
+};
+struct DeferredSequence { DWORD binding = 0; HWND window = nullptr; };
+static InputKeyState g_inputKeys[SHORTCUT_KEY_LIMIT];
+static uint64_t g_inputOrder = 0;
+static ShortcutMatch g_pendingSingle;
+static DWORD g_activeRepeats[MACRO_COUNT]{};
+static DeferredSequence g_deferredSequences[2];
+
+static void CancelRobloxRepeats() {
+    if (!g_repeatMask.load() || !MacroInRoblox(MacroForeground())) return;
+    ++g_repeatGeneration;
+    for (int i = 0; i < MACRO_COUNT; ++i) {
+        if (!g_activeRepeats[i]) continue;
+        TrackMacroAsync(i, false);
+        g_activeRepeats[i] = 0;
+    }
+}
+static bool IsHotbarKey(DWORD key) {
+    return (key >= '0' && key <= '9') || (key >= VK_NUMPAD0 && key <= VK_NUMPAD9);
+}
+
+static DWORD ActiveShortcut(int action) {
+    switch (action) {
+    case SHORTCUT_MODE: return g_modeSwitchEnabled.load() ? g_modeVk.load() : 0;
+    case SHORTCUT_HIDE: return g_hideVk.load();
+    case SHORTCUT_PAUSE: return g_macroToggleVk.load();
+    case SHORTCUT_FX: return g_fxEnabled.load() && !g_macrosPaused ? g_fxVk.load() : 0;
+    case SHORTCUT_SANG: return g_sangEnabled.load() && !g_macrosPaused ? g_sangVk.load() : 0;
+    }
+    const int index = action - SHORTCUT_REPEAT;
+    return MacroEnabled(index) ? g_repeatKeys[index].load() : 0;
+}
+static bool ShortcutUses(DWORD binding, DWORD key) {
+    return ShortcutFirst(binding) == key || ShortcutSecond(binding) == key;
+}
+static bool ShortcutIsDown(DWORD binding) {
+    const DWORD second = ShortcutSecond(binding);
+    return g_inputKeys[ShortcutFirst(binding)].order || (second && g_inputKeys[second].order);
+}
+static bool SequenceNeedsRelease(bool sang, DWORD binding) {
+    for (DWORD key : {ShortcutFirst(binding), ShortcutSecond(binding)}) {
+        if (IsModifierVk(key)) return true;
+        if (sang ? (key == VK_LBUTTON || key == '1' || key == 'C') : (key == 'F' || key == 'X')) return true;
+    }
+    return false;
+}
+static bool RunShortcut(ShortcutMatch match) {
+    if (!match.binding || ActiveShortcut(match.action) != match.binding) return false;
+    switch (match.action) {
+    case SHORTCUT_MODE:
+        return g_mainHwnd && PostMessageW(g_mainHwnd, WM_APP_CYCLE_MODE, match.binding, 0);
+    case SHORTCUT_HIDE:
+        return g_mainHwnd && PostMessageW(g_mainHwnd, WM_APP_TOGGLE_TASKBAR, match.binding, 0);
+    case SHORTCUT_PAUSE:
+        return g_mainHwnd && PostMessageW(g_mainHwnd, WM_APP_TOGGLE_MACROS, match.binding, 0);
+    case SHORTCUT_FX: case SHORTCUT_SANG: {
+        const bool sang = match.action == SHORTCUT_SANG;
+        const HWND target = MacroForeground();
+        if (!g_macroAsync.load() || !IsMacroWindow(target) ||
+            (sang && (!MacroInRoblox(target) || !CursorOverMacroTarget(target)))) return false;
+        if (SequenceNeedsRelease(sang, match.binding) && ShortcutIsDown(match.binding)) {
+            g_deferredSequences[sang] = { match.binding, target };
+            return true;
+        }
+        const DWORD binding = SequenceNeedsRelease(sang, match.binding) ? match.binding | SHORTCUT_RELEASED : match.binding;
+        return PostThreadMessageW(g_macroThreadId, sang ? WM_MACRO_SANG : WM_MACRO_FX, binding, (LPARAM)target);
+    }
+    }
+    const int index = match.action - SHORTCUT_REPEAT;
+    if (MACRO_KEYS[index].vk == VK_LBUTTON) CancelRobloxRepeats();
+    if (!TrackMacroAsync(index, true)) return false;
+    g_activeRepeats[index] = match.binding;
+    return true;
+}
+static void ReplayModifier(DWORD key, bool tap) {
+    INPUT input[2] = { MacroInput(key, false), MacroInput(key, true) };
+    for (INPUT& event : input) {
+        if (key == VK_RCONTROL || key == VK_RMENU || key == VK_LWIN || key == VK_RWIN)
+            event.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    MacroSend(tap ? 2 : 1, input);
+}
+static void RestoreUnmatchedModifiers() {
+    for (const DWORD key : {VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN}) {
+        InputKeyState& state = g_inputKeys[key];
+        if (state.delayedModifier && !state.modifierUsed) {
+            ReplayModifier(key, false);
+            state.delayedModifier = false;
+            state.swallowed = false;
+        }
+    }
+}
+static void TrackShortcutRelease(DWORD key, InputKeyState released, bool settings) {
+    for (int i = 0; i < MACRO_COUNT; ++i) {
+        if (!g_activeRepeats[i] || !ShortcutUses(g_activeRepeats[i], key)) continue;
+        TrackMacroAsync(i, false);
+        g_activeRepeats[i] = 0;
+    }
+    for (int i = 0; i < 2; ++i) {
+        DeferredSequence& request = g_deferredSequences[i];
+        if (!request.binding || ShortcutIsDown(request.binding)) continue;
+        const int action = i ? SHORTCUT_SANG : SHORTCUT_FX;
+        if (!settings && request.window == MacroForeground() && ActiveShortcut(action) == request.binding)
+            PostThreadMessageW(g_macroThreadId, i ? WM_MACRO_SANG : WM_MACRO_FX,
+                request.binding | SHORTCUT_RELEASED, (LPARAM)request.window);
+        request = {};
+    }
+    bool ranSingle = false;
+    if (g_pendingSingle.binding == key) {
+        ranSingle = !settings && RunShortcut(g_pendingSingle);
+        g_pendingSingle = {};
+    }
+    if (released.delayedModifier && !released.modifierUsed && !ranSingle) ReplayModifier(key, true);
+}
+static void TrackShortcutPress(DWORD key, InputKeyState& state) {
+    g_pendingSingle = {};
+    ShortcutMatch single, chord;
+    bool prefix = false, repeatPrefix = false;
+    uint64_t newest = 0;
+    for (int action = SHORTCUT_MODE; action < SHORTCUT_REPEAT + MACRO_COUNT; ++action) {
+        const DWORD binding = ActiveShortcut(action);
+        if (!binding) continue;
+        const DWORD first = ShortcutFirst(binding), second = ShortcutSecond(binding);
+        if (first == key) {
+            if (second) { prefix = true; repeatPrefix |= action >= SHORTCUT_REPEAT; }
+            else if (!single.binding) single = { binding, action };
+        } else if (second == key && g_inputKeys[first].order > newest) {
+            chord = { binding, action };
+            newest = g_inputKeys[first].order;
+        }
+    }
+    if (chord.binding && RunShortcut(chord)) {
+        InputKeyState& first = g_inputKeys[ShortcutFirst(chord.binding)];
+        if (first.delayedModifier) first.modifierUsed = true;
+        state.swallowed = true;
+        return;
+    }
+    RestoreUnmatchedModifiers();
+    if (repeatPrefix && IsModifierVk(key)) {
+        state.delayedModifier = true;
+        state.swallowed = true;
+    }
+    if (!single.binding || SequenceModifiersDown()) return;
+    if (single.action < SHORTCUT_REPEAT && (prefix || IsModifierVk(key))) {
+        g_pendingSingle = single;
+        return;
+    }
+    if (RunShortcut(single)) {
+        // Standalone mouse clicks keep their ordinary desktop behavior, except
+        // when they are the actual trigger for a repeat macro.
+        const bool normalClick = key == VK_LBUTTON || key == VK_RBUTTON;
+        state.swallowed = single.action >= SHORTCUT_REPEAT || (!normalClick && single.action != SHORTCUT_HIDE) ||
+                          key == VK_XBUTTON1 || key == VK_XBUTTON2;
+        state.delayedModifier = false;
+    }
+}
+
+static bool TrackShortcutInput(DWORD key, bool down) {
+    if (!IsShortcutKey(key)) return false;
+    InputKeyState& state = g_inputKeys[key];
+    const bool settings = g_kbHwnd && g_kbIsFg.load(std::memory_order_relaxed);
     if (!down) {
-        if (hiding) g_hideKeyHeld = 0;
-        if (cycling) g_modeKeyHeld = 0;
-        return cycling || (hiding && side);
+        const InputKeyState released = state;
+        state = {};
+        TrackShortcutRelease(key, released, settings);
+        if (released.swallowed) {
+            if (settings && g_kbCapturing.load())
+                PostMessageW(g_kbHwnd, WM_APP_KEY_CAPTURED, key, g_captureSession.load() * 2 + 1);
+            return true;
+        }
+    } else {
+        if (state.order) return state.swallowed;
+        state.order = ++g_inputOrder;
+        if (!settings && IsHotbarKey(key)) CancelRobloxRepeats();
     }
-    if (cycling || (hiding && side)) return true;
-    bool swallow = false;
-    if (!hiding && vk == g_hideVk.load() && PostMessageW(g_mainHwnd, WM_APP_TOGGLE_TASKBAR, 0, 0)) {
-        g_hideKeyHeld = vk;
-        swallow = side;
+    if (!settings) {
+        if (down) TrackShortcutPress(key, state);
+        return state.swallowed;
     }
-    if (vk != g_modeVk.load() || !PostMessageW(g_mainHwnd, WM_APP_CYCLE_MODE, 0, 0)) return swallow;
-    g_modeKeyHeld = vk;
+    if (g_profilePromptOpen.load() || !g_kbCapturing.load() || key == VK_LBUTTON) return false;
+    PostMessageW(g_kbHwnd, WM_APP_KEY_CAPTURED, key, g_captureSession.load() * 2 + !down);
+    if (down) state.swallowed = true;
     return true;
 }
 
+static DWORD KeyboardShortcutKey(const KBDLLHOOKSTRUCT& key) {
+    if (key.vkCode == VK_RETURN && (key.flags & LLKHF_EXTENDED)) return VK_NUMPAD_ENTER;
+    if (key.vkCode == VK_SHIFT) return MapVirtualKeyW(key.scanCode, MAPVK_VSC_TO_VK_EX);
+    if (key.vkCode == VK_CONTROL) return key.flags & LLKHF_EXTENDED ? VK_RCONTROL : VK_LCONTROL;
+    if (key.vkCode == VK_MENU) return key.flags & LLKHF_EXTENDED ? VK_RMENU : VK_LMENU;
+    return key.vkCode;
+}
 static LRESULT CALLBACK KeyboardHook(int code, WPARAM wp, LPARAM lp) {
     if (code != HC_ACTION) return CallNextHookEx(nullptr, code, wp, lp);
-    auto* k = (const KBDLLHOOKSTRUCT*)lp;
-    if (k->dwExtraInfo == MACRO_INPUT_TAG || k->dwExtraInfo == SORU_INPUT_TAG || (k->flags & LLKHF_INJECTED))
+    const auto& key = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
+    if (key.dwExtraInfo == MACRO_INPUT_TAG || key.dwExtraInfo == SORU_INPUT_TAG || (key.flags & LLKHF_INJECTED))
         return CallNextHookEx(nullptr, code, wp, lp);
-    bool down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
-    if (!down && (TrackMacroToggleKey(k->vkCode, false) || TrackFxKey(k->vkCode, false) ||
-        TrackModeOrHide(k->vkCode, false))) return 1;
-
-    if (down && (k->vkCode == SORU_VK || (g_soruScan && k->scanCode == g_soruScan && !(k->flags & LLKHF_EXTENDED)))) {
+    const bool down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
+    if (down && (key.vkCode == SORU_VK || (g_soruScan && key.scanCode == g_soruScan && !(key.flags & LLKHF_EXTENDED)))) {
         DWORD pid = g_robloxPid.load();
         if (pid && RobloxIsForeground(pid)) g_lastRPress.store(GetTickCount());
     }
-
-    if (g_profilePromptOpen.load(std::memory_order_relaxed) && g_kbHwnd) {
-        const HWND foreground = GetForegroundWindow();
-        if (foreground == g_kbHwnd || GetAncestor(foreground, GA_ROOTOWNER) == g_kbHwnd)
-            return CallNextHookEx(nullptr, code, wp, lp);
-    }
-    if (g_kbHwnd && g_kbIsFg.load(std::memory_order_relaxed) && !(k->flags & LLKHF_ALTDOWN)) {
-        if (IsScreenshotChord(k->vkCode)) return CallNextHookEx(nullptr, code, wp, lp);
-        if (down) PostMessageW(g_kbHwnd, WM_APP_KEY_CAPTURED, k->vkCode, 0);
-        if (!IsModifierVk(k->vkCode)) return 1;
-        return CallNextHookEx(nullptr, code, wp, lp);
-    }
-
-    if (TrackMacroToggleKey(k->vkCode, down) || TrackFxKey(k->vkCode, down) || TrackMacro(k->vkCode, down) ||
-        TrackModeOrHide(k->vkCode, down)) return 1;
+    if (TrackShortcutInput(KeyboardShortcutKey(key), down)) return 1;
     return CallNextHookEx(nullptr, code, wp, lp);
 }
-
-static bool TrackSideButton(WORD button, bool down) {
-    if (button != XBUTTON1 && button != XBUTTON2) return false;
-    const int index = button == XBUTTON1 ? 0 : 1;
-    const DWORD vk = button == XBUTTON1 ? VK_XBUTTON1 : VK_XBUTTON2;
-    if (g_sideCaptured[index]) {
-        if (!down) g_sideCaptured[index] = false;
-        return true;
-    }
-    if (!down) return TrackMacroToggleKey(vk, false) || TrackFxKey(vk, false) || TrackModeOrHide(vk, false);
-    if (g_profilePromptOpen.load()) return false;
-    if (g_kbHwnd && g_kbIsFg.load()) {
-        if (!g_kbCapturing.load() || !PostMessageW(g_kbHwnd, WM_APP_KEY_CAPTURED, vk, 0)) return false;
-        g_sideCaptured[index] = true;
-        return true;
-    }
-    return TrackMacroToggleKey(vk, true) || TrackFxKey(vk, true) || TrackModeOrHide(vk, true);
-}
-
 static LRESULT CALLBACK MouseHook(int code, WPARAM wp, LPARAM lp) {
-    if (code != HC_ACTION || (wp != WM_XBUTTONDOWN && wp != WM_XBUTTONUP &&
-        wp != WM_LBUTTONDOWN && wp != WM_LBUTTONUP)) return CallNextHookEx(nullptr, code, wp, lp);
-    const auto* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
-    if (m->dwExtraInfo == MACRO_INPUT_TAG || (m->flags & LLMHF_INJECTED))
+    if (code != HC_ACTION) return CallNextHookEx(nullptr, code, wp, lp);
+    const auto& mouse = *reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
+    if (mouse.dwExtraInfo == MACRO_INPUT_TAG || (mouse.flags & LLMHF_INJECTED))
         return CallNextHookEx(nullptr, code, wp, lp);
-    if (wp == WM_XBUTTONDOWN || wp == WM_XBUTTONUP) {
-        if (TrackSideButton(HIWORD(m->mouseData), wp == WM_XBUTTONDOWN)) return 1;
-    } else if (TrackMacro(VK_LBUTTON, wp == WM_LBUTTONDOWN, &m->pt)) return 1;
+    DWORD key = 0;
+    switch (wp) {
+    case WM_MOUSEWHEEL:
+        CancelRobloxRepeats();
+        break;
+    case WM_LBUTTONDOWN: case WM_LBUTTONUP: key = VK_LBUTTON; break;
+    case WM_RBUTTONDOWN: case WM_RBUTTONUP: key = VK_RBUTTON; break;
+    case WM_MBUTTONDOWN: case WM_MBUTTONUP: key = VK_MBUTTON; break;
+    case WM_XBUTTONDOWN: case WM_XBUTTONUP:
+        if (HIWORD(mouse.mouseData) == XBUTTON1) key = VK_XBUTTON1;
+        else if (HIWORD(mouse.mouseData) == XBUTTON2) key = VK_XBUTTON2;
+        break;
+    }
+    const bool down = wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN || wp == WM_XBUTTONDOWN;
+    if (key && TrackShortcutInput(key, down)) return 1;
     return CallNextHookEx(nullptr, code, wp, lp);
 }
 
@@ -3216,7 +3531,7 @@ static void ApplySettings(DWORD vk, unsigned mask, const Opts& opts) {
     SaveSettings();
     char cur = g_mode.load();
     if (cur && !ModeEnabled(cur, mask)) g_mode.store(FirstMode(mask));
-    if (vk == VK_CAPITAL) ForceCapsLockOff();
+    if (g_opts.modeSwitchEnabled && vk == VK_CAPITAL) ForceCapsLockOff();
     IndicatorSet(opts.indicator, g_mode.load(), opts.accent);
     UpdateTray(NIM_MODIFY);
 }
@@ -3282,25 +3597,28 @@ constexpr int KB_TABS = 6;
 enum {
     KB_NONE = 0, KB_MIN, KB_CLOSE, KB_CANCEL, KB_SAVE,
     KB_TAB_0, KB_TAB_1, KB_TAB_2, KB_TAB_3, KB_TAB_4, KB_TAB_5,
-    KB_MODE_X, KB_MODE_Z, KB_MODE_C, KB_MODE_V, KB_MODE_ADD,
+    KB_MODE_OFF, KB_MODE_X, KB_MODE_Z, KB_MODE_C, KB_MODE_V, KB_MODE_ADD,
     KB_EXTRA_0, KB_EXTRA_1, KB_EXTRA_2, KB_EXTRA_3, KB_EXTRA_4, KB_EXTRA_5,
     KB_EXTRA_6, KB_EXTRA_7, KB_EXTRA_8, KB_EXTRA_9, KB_EXTRA_10, KB_EXTRA_11,
     KB_EXTRA_12, KB_EXTRA_13, KB_EXTRA_14, KB_EXTRA_15, KB_EXTRA_16, KB_EXTRA_17,
     KB_EXTRA_18, KB_EXTRA_19, KB_EXTRA_20, KB_EXTRA_21,
-    KB_CHANGE, KB_HIDEKEY,
+    KB_MODE_SWITCH, KB_CHANGE, KB_HIDEKEY,
     KB_STY_0, KB_STY_1, KB_STY_2, KB_STY_3, KB_SLD_TIP,
     KB_IND_0, KB_IND_1, KB_IND_2, KB_IND_3, KB_IND_4,
     KB_SLD_R, KB_SLD_MATCH, KB_SLD_COOL, KB_TIMING_RESET,
     KB_SW_STATUS, KB_SW_REMEMBER, KB_SW_UPDATE, KB_CHECK_UPD,
     KB_ACC_0, KB_ACC_1, KB_ACC_2, KB_ACC_3, KB_ACC_4, KB_ACC_5, KB_ACC_6, KB_RESET,
     KB_STATS_RESET,
-    KB_MAC_0, KB_MAC_1, KB_MAC_2, KB_MAC_3, KB_MAC_4, KB_MAC_5, KB_MAC_6, KB_MAC_7,
-    KB_MSPD_0, KB_MSPD_1, KB_MSPD_2, KB_MKEY, KB_FXKEY, KB_FXWAIT,
+    KB_MAC_0, KB_MAC_1, KB_MAC_2, KB_MAC_3, KB_MAC_4, KB_MAC_5, KB_MAC_6, KB_MAC_7, KB_MAC_8,
+    KB_REPEAT_0, KB_REPEAT_LAST = KB_REPEAT_0 + MACRO_COUNT - 1,
+    KB_MSPD_0, KB_MSPD_1, KB_MSPD_2, KB_MKEY, KB_FXKEY, KB_FXWAIT, KB_SANGKEY, KB_FX_SWITCH, KB_SANG_SWITCH,
     KB_PROFILE_PICK, KB_PROFILE_CREATE, KB_PROFILE_SAVE, KB_PROFILE_DELETE,
+    KB_CAPTURE_LEFT, KB_CAPTURE_CLEAR,
     KB_NELEM
 };
 enum { KB_MSG_NOTE = 0, KB_MSG_NEW, KB_MSG_ERROR };
-enum { CAP_MODE, CAP_HIDE, CAP_PAUSE, CAP_FX, CAP_LETTER };
+enum { CAP_MODE, CAP_HIDE, CAP_PAUSE, CAP_FX, CAP_SANG, CAP_REPEAT, CAP_LETTER };
+static_assert(KB_MAC_8 - KB_MAC_0 + 1 == MACRO_COUNT, "one chip per repeat macro");
 static const wchar_t* KB_TAB_NAMES[KB_TABS] = { L"Keybind", L"Tooltips", L"Timing", L"General", L"Stats", L"Macros" };
 struct KbSliderDef { int id; const Range* range; int Opts::* field; const wchar_t* title; const wchar_t* sub; bool seconds; };
 static const KbSliderDef KB_SLIDERS[4] = {
@@ -3315,6 +3633,9 @@ static bool g_kbFirstRun = false;
 static bool g_kbRound = false;
 static int g_kbTab = 0;
 static DWORD g_kbPending = 0;
+static DWORD g_kbCaptureFirst = 0;
+static int g_kbRepeatIndex = 0;
+static bool g_kbCaptureLeftDown = false;
 static int g_kbCapTarget = CAP_MODE;
 static unsigned g_kbMask = 0;
 static Opts g_kbOpts;
@@ -3334,7 +3655,7 @@ static const wchar_t* KB_FIRST_NOTE = L"Caps Lock is the default. Click Change k
 static int KbPx(int v) { return MulDiv(v, g_kbDpi, 96); }
 static int KbSliderIdx(int id) { for (int i = 0; i < 4; i++) if (KB_SLIDERS[i].id == id) return i; return -1; }
 static int KbTabOf(int id) {
-    if (id >= KB_MODE_X && id <= KB_CHANGE) return 0;
+    if (id >= KB_MODE_OFF && id <= KB_CHANGE) return 0;
     if (id >= KB_STY_0 && id <= KB_IND_4) return 1;
     if (id >= KB_SLD_R && id <= KB_TIMING_RESET) return 2;
     if (id == KB_HIDEKEY || (id >= KB_SW_STATUS && id <= KB_RESET)) return 3;
@@ -3397,16 +3718,25 @@ static RECT KbSpread(int i, int n, int y, int h) {
     return { KbPx(x), KbPx(y), KbPx(x + w), KbPx(y + h) };
 }
 static RECT KbMacChipRect(int i) {
-    const int cols = 4;
+    const int cols = 5;
     int pad = 16, gap = 8;
     int w = (KbContentW() - pad * 2 - gap * (cols - 1)) / cols;
     int x = KbContentX() + pad + (i % cols) * (w + gap);
     int y = 148 + (i / cols) * 46;
     return { KbPx(x), KbPx(y), KbPx(x + w), KbPx(y + 36) };
 }
-static int KbFxPanelLeft() { return KbContentR() - 250; }
+static RECT KbRepeatKeyRect(int index) {
+    RECT binding = KbMacChipRect(index);
+    binding.left += KbPx(38);
+    InflateRect(&binding, -KbPx(3), -KbPx(4));
+    return binding;
+}
+static int KbShortcutPanelWidth() { return (KbContentW() - 24) / 3; }
+static int KbSangPanelLeft() { return KbContentR() - KbShortcutPanelWidth(); }
+static int KbFxPanelRight() { return KbSangPanelLeft() - 12; }
+static int KbFxPanelLeft() { return KbFxPanelRight() - KbShortcutPanelWidth(); }
 static RECT KbFxWaitTrack() {
-    return { KbPx(KbFxPanelLeft() + 16), KbPx(334), KbPx(KbContentR() - 16), KbPx(342) };
+    return { KbPx(KbFxPanelLeft() + 16), KbPx(344), KbPx(KbFxPanelRight() - 16), KbPx(350) };
 }
 static RECT KbMSpdRect(int i) {
     constexpr int widthGap = 8;
@@ -3467,13 +3797,21 @@ static RECT KbRect(int id) {
         return KbExtraRect(i);
     }
     if (id >= KB_PROFILE_PICK && id <= KB_PROFILE_DELETE) return KbProfileRect(id);
+    if (id >= KB_REPEAT_0 && id <= KB_REPEAT_LAST) return KbRepeatKeyRect(id - KB_REPEAT_0);
     switch (id) {
+    case KB_CAPTURE_LEFT: return { KbPx(KbContentR() - 230), KbPx(454), KbPx(KbContentR() - 86), KbPx(478) };
+    case KB_CAPTURE_CLEAR: return { KbPx(KbContentR() - 78), KbPx(454), KbPx(KbContentR()), KbPx(478) };
     case KB_MIN:          return { KbPx(KB_CLIENT_W - 72), KbPx(18), KbPx(KB_CLIENT_W - 54), KbPx(34) };
     case KB_CLOSE:        return { KbPx(KB_CLIENT_W - 46), KbPx(12), KbPx(KB_CLIENT_W - 16), KbPx(42) };
     case KB_CHANGE: {
         RECT key, mode;
         KbKeybindCards(key, mode);
         return { key.right - KbPx(150), key.top + KbPx(50), key.right - KbPx(18), key.bottom - KbPx(18) };
+    }
+    case KB_MODE_SWITCH: {
+        RECT key, mode;
+        KbKeybindCards(key, mode);
+        return { key.right - KbPx(70), key.top + KbPx(11), key.right - KbPx(18), key.top + KbPx(35) };
     }
     case KB_HIDEKEY:      return { KbPx(KbContentR() - 168), KbPx(384), KbPx(KbContentR() - 16), KbPx(416) };
     case KB_CANCEL:       return { KbPx(KB_CLIENT_W - 236), KbPx(KB_CLIENT_H - KB_FOOTER_H - 52), KbPx(KB_CLIENT_W - 140), KbPx(KB_CLIENT_H - KB_FOOTER_H - 16) };
@@ -3483,19 +3821,26 @@ static RECT KbRect(int id) {
     case KB_STATS_RESET:  return { KbPx(KbContentR() - 148), KbPx(400), KbPx(KbContentR() - 16), KbPx(424) };
     case KB_TAB_0: case KB_TAB_1: case KB_TAB_2: case KB_TAB_3: case KB_TAB_4: case KB_TAB_5:
         return KbTabRect(id - KB_TAB_0);
-    case KB_MAC_0: case KB_MAC_1: case KB_MAC_2: case KB_MAC_3: case KB_MAC_4: case KB_MAC_5: case KB_MAC_6: case KB_MAC_7:
-        return KbMacChipRect(id - KB_MAC_0);
+    case KB_MAC_0: case KB_MAC_1: case KB_MAC_2: case KB_MAC_3: case KB_MAC_4: case KB_MAC_5: case KB_MAC_6: case KB_MAC_7: case KB_MAC_8:
+    {
+        RECT label = KbMacChipRect(id - KB_MAC_0);
+        label.right = label.left + KbPx(38);
+        return label;
+    }
     case KB_MSPD_0: case KB_MSPD_1: case KB_MSPD_2:
         return KbMSpdRect(id - KB_MSPD_0);
-    case KB_FXKEY:        return { KbPx(KbContentR() - 126), KbPx(290), KbPx(KbContentR() - 16), KbPx(316) };
+    case KB_FXKEY:        return { KbPx(KbFxPanelRight() - 110), KbPx(315), KbPx(KbFxPanelRight() - 12), KbPx(337) };
+    case KB_SANGKEY:      return { KbPx(KbContentR() - 110), KbPx(315), KbPx(KbContentR() - 12), KbPx(337) };
+    case KB_FX_SWITCH:   return { KbPx(KbFxPanelRight() - 64), KbPx(291), KbPx(KbFxPanelRight() - 12), KbPx(312) };
+    case KB_SANG_SWITCH: return { KbPx(KbContentR() - 64), KbPx(291), KbPx(KbContentR() - 12), KbPx(312) };
     case KB_FXWAIT: {
         RECT t = KbFxWaitTrack();
-        return { t.left, t.top - KbPx(8), t.right, t.bottom + KbPx(8) };
+        return { t.left, t.top - KbPx(6), t.right, t.bottom + KbPx(7) };
     }
     case KB_MKEY:         return { KbPx(KbContentX() + 16), KbPx(KB_MACRO_CONTROL_TOP),
                                    KbPx(KbContentX() + 130), KbPx(KB_MACRO_CONTROL_BOTTOM) };
-    case KB_MODE_X: case KB_MODE_Z: case KB_MODE_C: case KB_MODE_V:
-        return KbChipRect(id - KB_MODE_X + 1);
+    case KB_MODE_OFF: case KB_MODE_X: case KB_MODE_Z: case KB_MODE_C: case KB_MODE_V:
+        return KbChipRect(id - KB_MODE_OFF);
     case KB_MODE_ADD:
         return KbExtraRect(ExtraCount(g_kbMask));
     case KB_STY_0: case KB_STY_1: case KB_STY_2: case KB_STY_3:
@@ -3519,6 +3864,10 @@ static RECT KbRect(int id) {
     return {};
 }
 static bool KbVisible(int id) {
+    if (id == KB_CAPTURE_LEFT || id == KB_CAPTURE_CLEAR) {
+        if (!g_kbCapturing || g_kbCapTarget == CAP_LETTER) return false;
+        return id == KB_CAPTURE_LEFT || g_kbCapTarget != CAP_MODE;
+    }
     int t = KbTabOf(id);
     return t < 0 || t == g_kbTab;
 }
@@ -3673,14 +4022,30 @@ static std::wstring KbAgo(DWORD ms) {
 }
 static bool KbTabDirty(int tab) {
     switch (tab) {
-    case 0: return g_kbPending != g_modeVk.load() || g_kbMask != g_modeMask.load() || g_kbOpts.hideKey != g_opts.hideKey;
-    case 5: return g_kbOpts.macros != g_opts.macros || g_kbOpts.macroSpeed != g_opts.macroSpeed || g_kbOpts.macroToggleKey != g_opts.macroToggleKey || g_kbOpts.fxKey != g_opts.fxKey || g_kbOpts.fxDelayMs != g_opts.fxDelayMs || g_kbOpts.macroConfig != g_opts.macroConfig;
+    case 0: return g_kbPending != g_modeVk.load() || g_kbMask != g_modeMask.load() || g_kbOpts.hideKey != g_opts.hideKey ||
+                   g_kbOpts.modeSwitchEnabled != g_opts.modeSwitchEnabled || g_kbOpts.includeOff != g_opts.includeOff;
+    case 5: return g_kbOpts.macros != g_opts.macros || g_kbOpts.macroSpeed != g_opts.macroSpeed ||
+                   g_kbOpts.repeatKeys != g_opts.repeatKeys ||
+                   g_kbOpts.macroToggleKey != g_opts.macroToggleKey || g_kbOpts.macroConfig != g_opts.macroConfig ||
+                   g_kbOpts.fxKey != g_opts.fxKey || g_kbOpts.fxDelayMs != g_opts.fxDelayMs || g_kbOpts.sangKey != g_opts.sangKey ||
+                   g_kbOpts.fxEnabled != g_opts.fxEnabled || g_kbOpts.sangEnabled != g_opts.sangEnabled;
     case 1: return g_kbOpts.tipStyle != g_opts.tipStyle || g_kbOpts.tipMs != g_opts.tipMs || g_kbOpts.indicator != g_opts.indicator;
     case 2: return g_kbOpts.rWindowMs != g_opts.rWindowMs || g_kbOpts.matchMs != g_opts.matchMs || g_kbOpts.cooldownMs != g_opts.cooldownMs;
     case 3: return g_kbOpts.statusTip != g_opts.statusTip || g_kbOpts.rememberPos != g_opts.rememberPos ||
                    g_kbOpts.autoUpdate != g_opts.autoUpdate || g_kbOpts.accent != g_opts.accent;
     }
     return false;
+}
+
+static void KbFlagShape(Gdiplus::Graphics& g, int id, bool enabled, COLORREF accent) {
+    const RECT button = KbRect(id);
+    const float radius = KbPx(8);
+    const float hot = g_kbHot[id];
+    KbFillRound(g, button, radius, KbMix(KbMix(KB_CHIP, accent, enabled ? 0.22f : 0.0f), KB_TEXT, hot * 0.08f));
+    KbStrokeRound(g, button, radius, KbMix(enabled ? accent : KB_LINE, KB_TEXT_DIM, hot * 0.45f));
+}
+static void KbFlagText(HDC dc, int id, bool enabled, COLORREF accent) {
+    KbText(dc, enabled ? L"On" : L"Off", KbRect(id), g_kbFontTiny, enabled ? accent : KB_TEXT_DIM, DT_CENTER);
 }
 
 static void KbSegmentedShapes(Gdiplus::Graphics& g, int n, RECT (*rectOf)(int), float pos, int hotBase, COLORREF acc, COLORREF accHi) {
@@ -4053,16 +4418,24 @@ static void KbPaint(HWND hwnd) {
     const bool capHide = g_kbCapturing && g_kbCapTarget == CAP_HIDE;
     const bool capMacro = g_kbCapturing && g_kbCapTarget == CAP_PAUSE;
     const bool capFx = g_kbCapturing && g_kbCapTarget == CAP_FX;
+    const bool capSang = g_kbCapturing && g_kbCapTarget == CAP_SANG;
     const bool capLetter = g_kbCapturing && g_kbCapTarget == CAP_LETTER;
     const COLORREF acc = AccBase(), accHi = AccHi();
 
-    const std::wstring keyText = tab == 0 ? (capMode ? std::wstring(L"Press a key") : KeyName(g_kbPending)) : std::wstring();
+    const std::wstring keyText = tab == 0 ? (capMode ? std::wstring(L"Recording") : ShortcutName(g_kbPending)) : std::wstring();
     const bool isNew = g_kbPending != g_modeVk.load();
     RECT face = {};
 
     const wchar_t* modeNames[5] = { L"Off", L"X", L"Z", L"C", L"V" };
+    bool modeIncluded[5] = { g_kbOpts.includeOff };
     RECT chip[5];
-    if (tab == 0) for (int i = 0; i < 5; i++) chip[i] = KbChipRect(i);
+    if (tab == 0) {
+        chip[0] = KbChipRect(0);
+        for (int i = 1; i < 5; i++) {
+            chip[i] = KbChipRect(i);
+            modeIncluded[i] = ModeEnabled(MODE_LETTERS[i - 1], g_kbMask);
+        }
+    }
     const int activeChip = tab == 0 ? KbActiveModeChip() : 0;
 
     unsigned sent[4]{}, sentTotal = 0, maxSent = 1, detected = 0, ignored = 0;
@@ -4186,6 +4559,7 @@ static void KbPaint(HWND hwnd) {
             face = { keyCard.left + KbPx(18), keyCard.top + KbPx(46), keyCard.left + KbPx(196), keyCard.bottom - KbPx(16) };
             KbFillRound(g, face, (float)KbPx(8), capMode ? KbMix(KB_CHIP, acc, 0.28f) : KB_CHIP);
             KbStrokeRound(g, face, (float)KbPx(8), capMode || isNew ? acc : KB_LINE, 220, capMode ? 1.5f : 1.0f);
+            KbFlagShape(g, KB_MODE_SWITCH, g_kbOpts.modeSwitchEnabled, acc);
             RECT b = KbRect(KB_CHANGE);
             float t = g_kbHot[KB_CHANGE];
             bool down = g_kbHover == KB_CHANGE && g_kbDown == KB_CHANGE;
@@ -4197,8 +4571,8 @@ static void KbPaint(HWND hwnd) {
                 KbStrokeRound(g, b, (float)KbPx(8), KbMix(KB_LINE, KB_TEXT_DIM, 0.7f * t));
             }
             for (int i = 0; i < 5; i++) {
-                float on = i == 0 ? 0.0f : (g_kbMask & ModeBit(MODE_LETTERS[i - 1]) ? 1.0f : 0.0f);
-                float hot = i == 0 ? 0.0f : g_kbHot[KB_MODE_X + i - 1];
+                float on = modeIncluded[i] ? 1.0f : 0.0f;
+                float hot = g_kbHot[KB_MODE_OFF + i];
                 COLORREF fill = KbMix(KbMix(KB_CHIP, RGB(255, 255, 255), 0.06f * hot), KbMix(KB_CHIP, acc, 0.22f), on);
                 COLORREF edge = KbMix(KbMix(KB_LINE, KB_TEXT_DIM, hot), acc, on);
                 KbFillRound(g, chip[i], (float)KbPx(8), fill);
@@ -4325,13 +4699,17 @@ static void KbPaint(HWND hwnd) {
             RECT cardA = KbCard(108, 272);
             KbFillRound(g, cardA, KB_RADIUS, KB_CARD);
             KbStrokeRound(g, cardA, KB_RADIUS, KB_LINE, 220);
-            RECT cardB = KbCard(284, 358), fxCard = cardB;
+            RECT cardB = KbCard(284, 358), fxCard = cardB, sangCard = cardB;
             cardB.right = KbPx(KbFxPanelLeft() - 12);
             fxCard.left = KbPx(KbFxPanelLeft());
+            fxCard.right = KbPx(KbFxPanelRight());
+            sangCard.left = KbPx(KbSangPanelLeft());
             KbFillRound(g, cardB, KB_RADIUS, KB_CARD);
             KbStrokeRound(g, cardB, KB_RADIUS, KB_LINE, 220);
             KbFillRound(g, fxCard, KB_RADIUS, KB_CARD);
             KbStrokeRound(g, fxCard, KB_RADIUS, KB_LINE, 220);
+            KbFillRound(g, sangCard, KB_RADIUS, KB_CARD);
+            KbStrokeRound(g, sangCard, KB_RADIUS, KB_LINE, 220);
             RECT cardC = KbCard(KB_MACRO_PANEL_TOP, KB_MACRO_PANEL_BOTTOM);
             RECT profileCard = cardC;
             cardC.right = KbPx(KbMacroKeyPanelRight());
@@ -4353,6 +4731,9 @@ static void KbPaint(HWND hwnd) {
                 COLORREF edge = KbMix(KbMix(KB_LINE, RGB(96, 96, 106), hot), acc, on);
                 KbFillRound(g, c, KB_RADIUS, fill);
                 KbStrokeRound(g, c, KB_RADIUS, edge, (BYTE)(170 + 85 * on));
+                const int id = KB_REPEAT_0 + i;
+                const bool capture = g_kbCapturing && g_kbCapTarget == CAP_REPEAT && g_kbRepeatIndex == i;
+                KbFlagShape(g, id, capture, acc);
             }
             KbSegmentedShapes(g, MACRO_SPEED_COUNT, KbMSpdRect, g_kbOpts.macroSpeed, KB_MSPD_0, acc, accHi);
             {
@@ -4373,11 +4754,13 @@ static void KbPaint(HWND hwnd) {
                 Gdiplus::Pen ring(KbCol(acc), 1.6f);
                 g.DrawEllipse(&ring, x - r + 1.0f, cy - r + 1.0f, r * 2 - 2.0f, r * 2 - 2.0f);
             }
-            for (int id : {KB_MKEY, KB_FXKEY}) {
+            KbFlagShape(g, KB_FX_SWITCH, g_kbOpts.fxEnabled, acc);
+            KbFlagShape(g, KB_SANG_SWITCH, g_kbOpts.sangEnabled, acc);
+            for (int id : {KB_MKEY, KB_FXKEY, KB_SANGKEY}) {
                 const RECT button = KbRect(id);
                 const float hover = g_kbHot[id];
                 const bool down = g_kbHover == id && g_kbDown == id;
-                if (id == KB_MKEY ? capMacro : capFx) {
+                if (id == KB_MKEY ? capMacro : id == KB_FXKEY ? capFx : capSang) {
                     KbFillRound(g, button, (float)KbPx(8), KbMix(KB_CHIP, acc, 0.22f));
                     KbStrokeRound(g, button, (float)KbPx(8), acc);
                 } else {
@@ -4387,6 +4770,14 @@ static void KbPaint(HWND hwnd) {
             }
         }
 
+        for (int id : {KB_CAPTURE_LEFT, KB_CAPTURE_CLEAR}) {
+            if (KbVisible(id)) KbFlagShape(g, id, false, acc);
+        }
+        if (g_kbCapturing || g_kbMsgKind == KB_MSG_ERROR || (tab == 5 && g_kbMsgKind != KB_MSG_NOTE)) {
+            RECT notice = { KbPx(KbContentX()), KbPx(454), KbPx(KbContentR()), KbPx(478) };
+            if (KbVisible(KB_CAPTURE_LEFT)) notice.right = KbRect(KB_CAPTURE_LEFT).left - KbPx(8);
+            KbFillRound(g, notice, KbPx(7), KB_CARD, 247);
+        }
         for (int id : { KB_CANCEL, KB_SAVE }) {
             RECT b = KbRect(id);
             float t = g_kbHot[id];
@@ -4420,16 +4811,16 @@ static void KbPaint(HWND hwnd) {
         RECT keyCard, modeCard;
         KbKeybindCards(keyCard, modeCard);
         KbText(dc, L"Mode switch key", contentLbl, g_kbFontTitle, KB_TEXT, DT_LEFT);
-        KbText(dc, L"Current key", { keyCard.left + KbPx(18), keyCard.top + KbPx(12), keyCard.right - KbPx(16), keyCard.top + KbPx(34) }, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
-        KbText(dc, keyText, face, g_kbFontBtn, capMode ? accHi : KB_TEXT, DT_CENTER);
-        KbText(dc, capMode ? L"Esc to cancel" : L"Change key", KbRect(KB_CHANGE), g_kbFontBtn,
+        KbText(dc, L"Mode switch", { keyCard.left + KbPx(18), keyCard.top + KbPx(12), keyCard.right - KbPx(16), keyCard.top + KbPx(34) }, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
+        KbText(dc, keyText, face, g_kbFontBtn, capMode ? accHi : g_kbOpts.modeSwitchEnabled ? KB_TEXT : KB_TEXT_DIM, DT_CENTER);
+        KbFlagText(dc, KB_MODE_SWITCH, g_kbOpts.modeSwitchEnabled, accHi);
+        KbText(dc, capMode ? L"Cancel binding" : L"Change key", KbRect(KB_CHANGE), g_kbFontBtn,
             capMode ? accHi : KbMix(KB_TEXT_DIM, KB_TEXT, g_kbHot[KB_CHANGE]), DT_CENTER);
         KbText(dc, L"Enabled modes", { modeCard.left + KbPx(18), modeCard.top + KbPx(8), modeCard.right - KbPx(16), modeCard.top + KbPx(26) }, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
-        KbText(dc, L"Press + then a letter. Click one to remove it.", { modeCard.left + KbPx(18), modeCard.top + KbPx(26), modeCard.right - KbPx(8), modeCard.top + KbPx(46) }, g_kbFontTiny, KB_TEXT_FAINT, DT_LEFT);
+        KbText(dc, L"Click Off to include or skip it. Use + to add a letter.", { modeCard.left + KbPx(18), modeCard.top + KbPx(26), modeCard.right - KbPx(8), modeCard.top + KbPx(46) }, g_kbFontTiny, KB_TEXT_FAINT, DT_LEFT);
         for (int i = 0; i < 5; i++) {
-            COLORREF c = KB_TEXT_DIM;
-            if (i > 0) c = KbMix(KbMix(KB_TEXT_FAINT, KB_TEXT, g_kbHot[KB_MODE_X + i - 1]), accHi, (g_kbMask & ModeBit(MODE_LETTERS[i - 1])) ? 1.0f : 0.0f);
-            if (i == activeChip) c = KB_TEXT;
+            COLORREF c = KbMix(KbMix(KB_TEXT_FAINT, KB_TEXT, g_kbHot[KB_MODE_OFF + i]), accHi, modeIncluded[i] ? 1.0f : 0.0f);
+            if (i == activeChip && modeIncluded[i]) c = KB_TEXT;
             KbText(dc, modeNames[i], chip[i], g_kbFontChip, c, DT_CENTER);
         }
         {
@@ -4443,8 +4834,6 @@ static void KbPaint(HWND hwnd) {
             KbText(dc, capLetter ? L"..." : L"+", KbExtraRect(extras), g_kbFontChip,
                 capLetter ? accHi : KbMix(KB_TEXT_DIM, KB_TEXT, g_kbHot[KB_MODE_ADD]), DT_CENTER);
         }
-        if (g_kbMsgKind == KB_MSG_ERROR)
-            KbText(dc, g_kbMsg, { KbPx(KbContentX()), KbPx(KB_CLIENT_H - KB_FOOTER_H - 78), KbPx(KbContentX() + 420), KbPx(KB_CLIENT_H - KB_FOOTER_H - 58) }, g_kbFontTiny, KB_ERROR, DT_LEFT);
     } else if (tab == 1) {
         static const wchar_t* STYLE_NAME[TIP_STYLES] = { L"Plain", L"Pill", L"Strip", L"Keycap" };
         RECT rs = KbSliderRow(KB_SLD_TIP);
@@ -4491,8 +4880,8 @@ static void KbPaint(HWND hwnd) {
         KbText(dc, L"THEME", { KbPx(KbContentX() + 16), KbPx(296), KbPx(KbContentR() - 16), KbPx(312) }, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
         KbText(dc, KB_ACCENTS[g_kbOpts.accent].name, { KbPx(KbContentX() + 180), KbPx(296), KbPx(KbContentR() - 16), KbPx(312) }, g_kbFontTiny, KB_TEXT_FAINT, DT_RIGHT);
         KbText(dc, L"Hide from taskbar", { KbPx(KbContentX() + 16), KbPx(384), KbPx(KbContentR() - 180), KbPx(416) }, g_kbFontBtn, KB_TEXT, DT_LEFT);
-        KbText(dc, capHide ? std::wstring(L"Press a key")
-                           : (g_kbOpts.hideKey ? KeyName((DWORD)g_kbOpts.hideKey) : std::wstring(L"None")),
+        KbText(dc, capHide ? std::wstring(L"Recording")
+                           : (g_kbOpts.hideKey ? ShortcutName(g_kbOpts.hideKey) : std::wstring(L"None")),
             KbRect(KB_HIDEKEY), g_kbFontBtn,
             capHide ? accHi : KbMix(KB_TEXT_DIM, KB_TEXT, g_kbHot[KB_HIDEKEY]), DT_CENTER);
         KbText(dc, L"Reset everything to defaults", KbRect(KB_RESET), g_kbFontSmall,
@@ -4527,12 +4916,18 @@ static void KbPaint(HWND hwnd) {
     else {
         static const wchar_t* SPEED_NAME[MACRO_SPEED_COUNT] = { L"Paced", L"Fast", L"Super fast" };
         KbText(dc, L"SPAM KEYS", { KbPx(KbContentX() + 16), KbPx(122), KbPx(KbContentR() - 16), KbPx(138) }, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
-        for (int i = 0; i < MACRO_COUNT; i++)
-            KbText(dc, MACRO_KEYS[i].label, KbMacChipRect(i), g_kbFontChip,
+        for (int i = 0; i < MACRO_COUNT; i++) {
+            KbText(dc, MACRO_KEYS[i].label, KbRect(KB_MAC_0 + i), g_kbFontChip,
                 KbMix(KbMix(KB_TEXT_FAINT, KB_TEXT_DIM, g_kbHot[KB_MAC_0 + i]), accHi, ((g_kbOpts.macros >> i) & 1u)), DT_CENTER);
-        KbText(dc, L"Click a key to turn its spam on or off. M1 only runs while Roblox is focused.",
+            const int id = KB_REPEAT_0 + i;
+            const bool capture = g_kbCapturing && g_kbCapTarget == CAP_REPEAT && g_kbRepeatIndex == i;
+            const DWORD binding = g_kbOpts.repeatKeys[i];
+            KbText(dc, capture ? L"Recording" : ShortcutName(binding, ShortcutSecond(binding) != 0), KbRect(id), g_kbFontTiny,
+                capture ? accHi : KbMix(KB_TEXT_DIM, KB_TEXT, g_kbHot[id]), DT_CENTER);
+        }
+        KbText(dc, L"Click the left label to toggle repeat. Click the shortcut to change what triggers it.",
             { KbPx(KbContentX() + 16), KbPx(238), KbPx(KbContentR() - 16), KbPx(252) }, g_kbFontTiny, KB_TEXT_FAINT, DT_LEFT);
-        KbText(dc, L"That key is only tapped, never held. Every other key still works.",
+        KbText(dc, L"M1 and Desync Sang C run while Roblox is focused.",
             { KbPx(KbContentX() + 16), KbPx(252), KbPx(KbContentR() - 16), KbPx(266) }, g_kbFontTiny, KB_TEXT_FAINT, DT_LEFT);
         KbText(dc, L"SPEED", { KbPx(KbContentX() + 16), KbPx(294), KbPx(KbContentR() - 16), KbPx(310) }, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
         for (int i = 0; i < MACRO_SPEED_COUNT; i++) {
@@ -4540,13 +4935,26 @@ static void KbPaint(HWND hwnd) {
             COLORREF c = KbMix(KbMix(KB_TEXT_FAINT, KB_TEXT_DIM, g_kbHot[KB_MSPD_0 + i]), AccOn(), closeness);
             KbText(dc, SPEED_NAME[i], KbMSpdRect(i), g_kbFontChip, c, DT_CENTER);
         }
-        const int fxLeft = KbPx(KbFxPanelLeft() + 16), fxRight = KbPx(KbContentR() - 16);
-        KbText(dc, L"FX Control", { fxLeft, KbPx(292), KbRect(KB_FXKEY).left - KbPx(8), KbPx(314) }, g_kbFontBtn, KB_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        const int fxLeft = KbPx(KbFxPanelLeft() + 16);
+        const RECT fxKey = KbRect(KB_FXKEY), fxSwitch = KbRect(KB_FX_SWITCH);
+        KbText(dc, L"FX Control", { fxLeft, fxSwitch.top, fxSwitch.left - KbPx(8), fxSwitch.bottom },
+            g_kbFontBtn, KB_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         wchar_t fxWait[40];
         swprintf(fxWait, 40, L"F  \u2192  %d ms  \u2192  X", g_kbOpts.fxDelayMs);
-        KbText(dc, fxWait, { fxLeft, KbPx(316), fxRight, KbPx(332) }, g_kbFontSmall, KB_TEXT_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        KbText(dc, capFx ? std::wstring(L"Press a key") : (g_kbOpts.fxKey ? KeyName(g_kbOpts.fxKey) : L"Bind key"),
-            KbRect(KB_FXKEY), g_kbFontBtn, capFx ? accHi : KbMix(KB_TEXT_DIM, KB_TEXT, g_kbHot[KB_FXKEY]), DT_CENTER);
+        KbText(dc, fxWait, { fxLeft, fxKey.top, fxKey.left - KbPx(8), fxKey.bottom },
+            g_kbFontTiny, KB_TEXT_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        KbText(dc, capFx ? std::wstring(L"Recording") : (g_kbOpts.fxKey ? ShortcutName(g_kbOpts.fxKey) : L"Bind key"),
+            fxKey, g_kbFontTiny, capFx ? accHi : KbMix(KB_TEXT_DIM, KB_TEXT, g_kbHot[KB_FXKEY]), DT_CENTER);
+        KbFlagText(dc, KB_FX_SWITCH, g_kbOpts.fxEnabled, accHi);
+        const int sangLeft = KbPx(KbSangPanelLeft() + 16);
+        const RECT sangKey = KbRect(KB_SANGKEY), sangSwitch = KbRect(KB_SANG_SWITCH);
+        KbText(dc, L"Desync Sang C", { sangLeft, sangSwitch.top, sangSwitch.left - KbPx(8), sangSwitch.bottom }, g_kbFontBtn,
+            KB_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        KbText(dc, L"M1 \u00d72, 1, C \u00d72", { sangLeft, sangKey.top, sangKey.left - KbPx(8), sangKey.bottom },
+            g_kbFontTiny, KB_TEXT_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        KbText(dc, capSang ? std::wstring(L"Recording") : (g_kbOpts.sangKey ? ShortcutName(g_kbOpts.sangKey) : L"Bind key"),
+            sangKey, g_kbFontTiny, capSang ? accHi : KbMix(KB_TEXT_DIM, KB_TEXT, g_kbHot[KB_SANGKEY]), DT_CENTER);
+        KbFlagText(dc, KB_SANG_SWITCH, g_kbOpts.sangEnabled, accHi);
         const int chosen = g_kbOpts.macroConfig;
         const RECT caption = { KbPx(KbProfilePanelLeft() + 16), KbPx(377), KbPx(KbContentR() - 16), KbPx(395) };
         KbText(dc, L"BUILD CONFIG", caption, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
@@ -4567,18 +4975,24 @@ static void KbPaint(HWND hwnd) {
         const int pauseLeft = KbPx(KbContentX() + 16), pauseRight = KbPx(KbMacroKeyPanelRight() - 16);
         KbText(dc, L"PAUSE / RESUME KEY", { pauseLeft, caption.top, pauseRight, caption.bottom },
             g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
-        KbText(dc, capMacro ? std::wstring(L"Press a key")
-                            : (g_kbOpts.macroToggleKey ? KeyName(g_kbOpts.macroToggleKey) : std::wstring(L"None")),
-            KbRect(KB_MKEY), g_kbFontBtn,
+        KbText(dc, capMacro ? std::wstring(L"Recording")
+                            : (g_kbOpts.macroToggleKey ? ShortcutName(g_kbOpts.macroToggleKey) : std::wstring(L"None")),
+            KbRect(KB_MKEY), g_kbFontTiny,
             capMacro ? accHi : KbMix(KB_TEXT_DIM, KB_TEXT, g_kbHot[KB_MKEY]), DT_CENTER);
-        if (g_kbMsgKind != KB_MSG_NOTE)
-            KbText(dc, g_kbMsg, { pauseLeft, KbPx(454), caption.right, KbPx(475) },
-                g_kbFontTiny, g_kbMsgKind == KB_MSG_ERROR ? KB_ERROR : accHi, DT_LEFT);
-        if (g_macrosPaused || g_opts.macros == 0)
-            KbText(dc, g_macrosPaused ? L"Macros are paused" : L"No macro keys are saved yet",
+        if (g_macrosPaused || (!g_opts.macros && !(g_opts.fxEnabled && g_opts.fxKey) && !(g_opts.sangEnabled && g_opts.sangKey)))
+            KbText(dc, g_macrosPaused ? L"Macros are paused" : L"No active macros",
                 { pauseLeft, KbPx(428), pauseRight, KbPx(447) }, g_kbFontTiny, g_macrosPaused ? KB_WARN : KB_TEXT_FAINT, DT_LEFT);
     }
 
+    if (g_kbCapturing || g_kbMsgKind == KB_MSG_ERROR || (tab == 5 && g_kbMsgKind != KB_MSG_NOTE)) {
+        const int right = KbVisible(KB_CAPTURE_LEFT) ? KbRect(KB_CAPTURE_LEFT).left - KbPx(10) : KbPx(KbContentR());
+        KbText(dc, g_kbMsg, { KbPx(KbContentX() + 16), KbPx(454), right, KbPx(478) },
+            g_kbFontTiny, g_kbMsgKind == KB_MSG_ERROR ? KB_ERROR : accHi, DT_LEFT);
+    }
+    if (KbVisible(KB_CAPTURE_LEFT))
+        KbText(dc, L"Capture left click", KbRect(KB_CAPTURE_LEFT), g_kbFontTiny, KB_TEXT, DT_CENTER);
+    if (KbVisible(KB_CAPTURE_CLEAR))
+        KbText(dc, g_kbCapTarget == CAP_REPEAT ? L"Reset" : L"Clear", KbRect(KB_CAPTURE_CLEAR), g_kbFontTiny, KB_TEXT, DT_CENTER);
     if (anyDirty)
         KbText(dc, L"Unsaved changes", { KbPx(KbContentX()), KbPx(KB_CLIENT_H - KB_FOOTER_H - 48), KbPx(KbContentX() + 220), KbPx(KB_CLIENT_H - KB_FOOTER_H - 20) }, g_kbFontSmall, accHi, DT_LEFT);
     KbText(dc, L"Cancel", KbRect(KB_CANCEL), g_kbFontBtn, KbMix(KB_TEXT_DIM, KB_TEXT, g_kbHot[KB_CANCEL]), DT_CENTER);
@@ -4611,8 +5025,8 @@ static void KbPaint(HWND hwnd) {
 static void KbRefreshMsg() {
     if (g_kbCapturing) {
         g_kbMsg = g_kbCapTarget == CAP_LETTER ? L"Press the letter to add. Esc cancels."
-            : g_kbCapTarget == CAP_MODE ? L"Press a key or side mouse button. Esc cancels."
-            : L"Press a key or side mouse button. Backspace clears it, Esc cancels.";
+            : g_kbCaptureFirst ? ShortcutName(g_kbCaptureFirst) + L" held. Press a second key or release to use it alone."
+            : L"Press and release one key, or hold it and press a second. Click the picker again to cancel.";
         g_kbMsgKind = KB_MSG_NEW;
         return;
     }
@@ -4752,17 +5166,25 @@ static void KbSetTab(HWND hwnd, int tab) {
     KbUpdateStatsTimer(hwnd);
     KbRepaint(hwnd);
 }
-static void KbToggleCapture(HWND hwnd, int target) {
-    const bool capture = !g_kbCapturing || g_kbCapTarget != target;
+static void KbToggleCapture(HWND hwnd, int target, int index = 0) {
+    const bool capture = !g_kbCapturing || g_kbCapTarget != target || (target == CAP_REPEAT && index != g_kbRepeatIndex);
+    g_kbCapturing = false;
+    ++g_captureSession;
+    g_kbCaptureFirst = 0;
+    g_kbCaptureLeftDown = false;
     g_kbCapTarget = target;
+    g_kbRepeatIndex = index;
     g_kbCapturing = capture;
     KbRefreshMsg();
     KbRepaint(hwnd);
 }
 static void KbToggleMacro(HWND hwnd, int i) {
-    DWORD vk = MACRO_KEYS[i].vk;
-    if (!(g_kbOpts.macros & (1u << i)) && (vk == g_kbPending || vk == (DWORD)g_kbOpts.hideKey)) {
-        g_kbMsg = std::wstring(MACRO_KEYS[i].label) + L" is your mode or hide key, so it can't be a macro.";
+    const DWORD binding = g_kbOpts.repeatKeys[i];
+    if (!(g_kbOpts.macros & (1u << i)) &&
+        ((g_kbOpts.modeSwitchEnabled && binding == g_kbPending) || binding == g_kbOpts.hideKey ||
+         binding == g_kbOpts.macroToggleKey || (g_kbOpts.fxEnabled && binding == g_kbOpts.fxKey) ||
+         (g_kbOpts.sangEnabled && binding == g_kbOpts.sangKey))) {
+        g_kbMsg = ShortcutName(binding) + L" is already assigned. Change this macro's trigger first.";
         g_kbMsgKind = KB_MSG_ERROR;
         KbRepaint(hwnd);
         return;
@@ -4770,6 +5192,43 @@ static void KbToggleMacro(HWND hwnd, int i) {
     g_kbOpts.macros ^= 1u << i;
     KbRefreshMsg();
     KbRepaint(hwnd);
+}
+static void KbFinishBinding(HWND hwnd, DWORD binding) {
+    DWORD* const shortcuts[] = { &g_kbPending, &g_kbOpts.hideKey, &g_kbOpts.macroToggleKey, &g_kbOpts.fxKey, &g_kbOpts.sangKey };
+    DWORD* chosen = g_kbCapTarget == CAP_REPEAT ? &g_kbOpts.repeatKeys[g_kbRepeatIndex] : shortcuts[g_kbCapTarget];
+    bool duplicate = false;
+    if (binding) {
+        for (const DWORD* other : shortcuts)
+            duplicate |= other != chosen && *other == binding;
+        if (g_kbCapTarget == CAP_REPEAT) {
+            for (const DWORD& other : g_kbOpts.repeatKeys) duplicate |= &other != chosen && other == binding;
+        } else {
+            for (int i = 0; i < MACRO_COUNT; ++i)
+                duplicate |= (g_kbOpts.macros & (1u << i)) && g_kbOpts.repeatKeys[i] == binding;
+        }
+    }
+    g_kbCaptureFirst = 0;
+    if (duplicate) {
+        g_kbMsg = ShortcutName(binding) + L" is already assigned. Try a different shortcut.";
+        g_kbMsgKind = KB_MSG_ERROR;
+    } else {
+        *chosen = binding;
+        g_kbCapturing = false;
+        KbRefreshMsg();
+    }
+    KbRepaint(hwnd);
+}
+static void KbCaptureEdge(HWND hwnd, DWORD key, bool released) {
+    if (!IsShortcutKey(key) || !g_kbCapturing) return;
+    if (released) {
+        if (g_kbCaptureFirst == key) KbFinishBinding(hwnd, key);
+    } else if (!g_kbCaptureFirst) {
+        g_kbCaptureFirst = key;
+        KbRefreshMsg();
+        KbRepaint(hwnd);
+    } else if (g_kbCaptureFirst != key) {
+        KbFinishBinding(hwnd, MakeShortcut(g_kbCaptureFirst, key));
+    }
 }
 static void KbSetMacroSpeed(HWND hwnd, int i) {
     g_kbOpts.macroSpeed = i;
@@ -4785,6 +5244,12 @@ static void KbToggleMode(HWND hwnd, int i) {
         g_kbMask = next;
         KbRefreshMsg();
     }
+    KbRepaint(hwnd);
+}
+static void KbToggleFlag(HWND hwnd, bool& value) {
+    value = !value;
+    g_kbCapturing = false;
+    KbRefreshMsg();
     KbRepaint(hwnd);
 }
 static void KbRemoveExtra(HWND hwnd, int index) {
@@ -4930,9 +5395,11 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         break;
     case WM_APP_KEY_CAPTURED: {
         const int tab = (g_kbCapTarget == CAP_MODE || g_kbCapTarget == CAP_LETTER) ? 0 : g_kbCapTarget == CAP_HIDE ? 3 : 5;
-        if (!g_kbCapturing || g_kbTab != tab) return 0;
+        if (!g_kbCapturing || g_kbTab != tab || (unsigned)lp / 2 != g_captureSession.load()) return 0;
         const DWORD vk = (DWORD)wp;
+        const bool released = (lp & 1) != 0;
         if (g_kbCapTarget == CAP_LETTER) {
+            if (released) return 0;
             if (vk == VK_ESCAPE) {
                 g_kbCapturing = false;
                 KbRefreshMsg();
@@ -4953,33 +5420,7 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             KbRepaint(hwnd);
             return 0;
         }
-        const DWORD hide = (DWORD)g_kbOpts.hideKey, pause = g_kbOpts.macroToggleKey, fx = g_kbOpts.fxKey;
-        bool allowed = false;
-        switch (g_kbCapTarget) {
-        case CAP_MODE:  allowed = IsAllowedModeKey(vk) && vk != hide && vk != pause && vk != fx; break;
-        case CAP_HIDE:  allowed = IsAllowedModeKey(vk) && vk != g_kbPending && vk != pause && vk != fx; break;
-        case CAP_PAUSE: allowed = IsAllowedMacroShortcut(vk, g_kbPending, hide) && vk != fx; break;
-        case CAP_FX:    allowed = IsAllowedMacroShortcut(vk, g_kbPending, hide) && vk != pause; break;
-        }
-        const bool clear = vk == VK_BACK && g_kbCapTarget != CAP_MODE;
-        if (vk == VK_ESCAPE) {
-            g_kbCapturing = false;
-            KbRefreshMsg();
-        } else if (clear || allowed) {
-            const DWORD binding = clear ? 0 : vk;
-            switch (g_kbCapTarget) {
-            case CAP_MODE:  g_kbPending = binding; break;
-            case CAP_HIDE:  g_kbOpts.hideKey = (int)binding; break;
-            case CAP_PAUSE: g_kbOpts.macroToggleKey = binding; break;
-            case CAP_FX:    g_kbOpts.fxKey = binding; break;
-            }
-            g_kbCapturing = false;
-            KbRefreshMsg();
-        } else {
-            g_kbMsg = KeyName(vk) + L" can't be used here. Choose an unused key.";
-            g_kbMsgKind = KB_MSG_ERROR;
-        }
-        KbRepaint(hwnd);
+        KbCaptureEdge(hwnd, vk, released);
         return 0;
     }
     case WM_TIMER:
@@ -5017,6 +5458,12 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         break;
     case WM_LBUTTONDOWN: {
         int hit = KbHit((int)(short)LOWORD(lp), (int)(short)HIWORD(lp));
+        if (hit == KB_CAPTURE_LEFT) {
+            g_kbCaptureLeftDown = true;
+            SetCapture(hwnd);
+            KbCaptureEdge(hwnd, VK_LBUTTON, false);
+            return 0;
+        }
         if (hit == KB_FXWAIT || KbSliderIdx(hit) >= 0) {
             g_kbDrag = hit;
             SetCapture(hwnd);
@@ -5029,6 +5476,12 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         return 0;
     }
     case WM_LBUTTONUP: {
+        if (g_kbCaptureLeftDown) {
+            g_kbCaptureLeftDown = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            KbCaptureEdge(hwnd, VK_LBUTTON, true);
+            return 0;
+        }
         if (g_kbDrag) {
             int dragged = g_kbDrag;
             g_kbDrag = KB_NONE;
@@ -5042,6 +5495,7 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         if (GetCapture() == hwnd) ReleaseCapture();
         if (pressed && pressed == KbHit((int)(short)LOWORD(lp), (int)(short)HIWORD(lp))) {
             if (pressed >= KB_TAB_0 && pressed <= KB_TAB_5) KbSetTab(hwnd, pressed - KB_TAB_0);
+            else if (pressed == KB_MODE_OFF) KbToggleFlag(hwnd, g_kbOpts.includeOff);
             else if (pressed >= KB_MODE_X && pressed <= KB_MODE_V) KbToggleMode(hwnd, pressed - KB_MODE_X);
             else if (pressed == KB_MODE_ADD) KbToggleCapture(hwnd, CAP_LETTER);
             else if (pressed >= KB_EXTRA_0 && pressed <= KB_EXTRA_21) KbRemoveExtra(hwnd, pressed - KB_EXTRA_0);
@@ -5054,12 +5508,18 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             else if (pressed >= KB_ACC_0 && pressed <= KB_ACC_6) KbSetAccent(hwnd, pressed - KB_ACC_0);
             else if (pressed == KB_TIMING_RESET) KbResetTiming(hwnd);
             else if (pressed == KB_RESET) KbReset(hwnd);
+            else if (pressed == KB_MODE_SWITCH) KbToggleFlag(hwnd, g_kbOpts.modeSwitchEnabled);
             else if (pressed == KB_CHANGE) KbToggleCapture(hwnd, CAP_MODE);
             else if (pressed == KB_HIDEKEY) KbToggleCapture(hwnd, CAP_HIDE);
-            else if (pressed >= KB_MAC_0 && pressed <= KB_MAC_7) KbToggleMacro(hwnd, pressed - KB_MAC_0);
+            else if (pressed >= KB_MAC_0 && pressed <= KB_MAC_8) KbToggleMacro(hwnd, pressed - KB_MAC_0);
+            else if (pressed >= KB_REPEAT_0 && pressed <= KB_REPEAT_LAST) KbToggleCapture(hwnd, CAP_REPEAT, pressed - KB_REPEAT_0);
+            else if (pressed == KB_CAPTURE_CLEAR) KbFinishBinding(hwnd, g_kbCapTarget == CAP_REPEAT ? MACRO_KEYS[g_kbRepeatIndex].vk : 0);
             else if (pressed >= KB_MSPD_0 && pressed <= KB_MSPD_2) KbSetMacroSpeed(hwnd, pressed - KB_MSPD_0);
             else if (pressed == KB_MKEY) KbToggleCapture(hwnd, CAP_PAUSE);
             else if (pressed == KB_FXKEY) KbToggleCapture(hwnd, CAP_FX);
+            else if (pressed == KB_SANGKEY) KbToggleCapture(hwnd, CAP_SANG);
+            else if (pressed == KB_FX_SWITCH) KbToggleFlag(hwnd, g_kbOpts.fxEnabled);
+            else if (pressed == KB_SANG_SWITCH) KbToggleFlag(hwnd, g_kbOpts.sangEnabled);
             else if (pressed == KB_PROFILE_PICK) KbPickMacroConfig(hwnd);
             else if (pressed >= KB_PROFILE_CREATE && pressed <= KB_PROFILE_DELETE) KbEditMacroConfig(hwnd, pressed);
             else if (pressed == KB_STATS_RESET) { ResetStats(); KbRepaint(hwnd); }
@@ -5070,7 +5530,8 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                     if (index >= 0 && (g_kbOpts.macros != g_macroConfigs[index].macros ||
                         g_kbOpts.macroSpeed != g_macroConfigs[index].speed)) g_kbOpts.macroConfig = -1;
                     ApplySettings(g_kbPending, g_kbMask, g_kbOpts);
-                    if (g_opts.statusTip) ShowTip(L"Mode key: " + KeyName(g_kbPending) + L"\n" + CycleText(), STATUS_TIP_MS);
+                    if (g_opts.statusTip)
+                        ShowTip(ModeKeyStatus() + (g_opts.modeSwitchEnabled ? L"\n" + CycleText() : L""), STATUS_TIP_MS);
                 }
                 DestroyWindow(hwnd);
             }
@@ -5445,21 +5906,23 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!wp) SetStatus(L"Keyboard hook failed: the mode key won't work", 2);
         else if (g_startupUpdated) ShowTip(std::wstring(L"MetaSoru updated\nv") + APP_VERSION, STATUS_TIP_MS * 2);
         else if (g_keyConfigured && g_opts.statusTip)
-            ShowTip(L"MetaSoru running\n" + KeyName(g_modeVk.load()) + L": " + CycleText(), STATUS_TIP_MS);
+            ShowTip(L"MetaSoru running\n" + ModeKeyStatus() + (g_opts.modeSwitchEnabled ? L"\n" + CycleText() : L""), STATUS_TIP_MS);
         return 0;
     case WM_APP_TOGGLE_MACROS:
+        if ((DWORD)wp != g_macroToggleVk.load()) return 0;
         g_macrosPaused = !g_macrosPaused;
         RequestMacroStop();
         ShowTip(g_macrosPaused ? L"MetaSoru\nMacros paused" : L"MetaSoru\nMacros on", STATUS_TIP_MS);
         if (g_kbHwnd) PostMessageW(g_kbHwnd, WM_APP_REFRESH, 0, 0);
         return 0;
     case WM_APP_TOGGLE_TASKBAR:
+        if ((DWORD)wp != g_hideVk.load()) return 0;
         g_taskbarHidden = !g_taskbarHidden;
         SyncTaskbar();
         if (g_opts.statusTip) ShowTip(g_taskbarHidden ? L"MetaSoru\nHidden from the taskbar" : L"MetaSoru\nShown in the taskbar", STATUS_TIP_MS);
         return 0;
     case WM_APP_CYCLE_MODE:
-        CycleMode();
+        if ((DWORD)wp == g_modeVk.load()) CycleMode();
         return 0;
     case WM_APP_STATUS:
         UpdateTray(NIM_MODIFY);
@@ -5471,7 +5934,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, (L"MetaSoru " + std::wstring(APP_VERSION)).c_str());
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, (L"Keybind: " + KeyName(g_modeVk.load())).c_str());
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, ModeKeyStatus().c_str());
             HMENU modes = CreatePopupMenu();
             {
                 char cur = g_mode.load();
@@ -5558,18 +6021,23 @@ static void ReplaceOldInstance() {
     WaitForSingleObject(mutex, 3000);
 }
 
-static void MacroBegin(int index, HWND window) {
-    if (index < 0 || index >= MACRO_COUNT || !g_macroSwallow[index].load()) return;
+static void MacroBegin(WPARAM start, HWND window) {
+    const int index = (int)(start & REPEAT_INDEX_MASK);
+    const unsigned generation = (unsigned)(start >> REPEAT_INDEX_BITS);
+    if (index >= MACRO_COUNT || generation != g_repeatGeneration.load() || !MacroEnabled(index) || MacroModifiersDown()) return;
     HeldMacro& state = g_heldMacros[index];
     if (state.held) return;
     const DWORD vk = MACRO_KEYS[index].vk;
+    if (window != MacroForeground() || !MacroTargetOk(vk, window)) return;
+    if (vk == VK_LBUTTON && !CursorOverMacroTarget(window)) return;
     state = {};
     state.held = true;
     state.take = true;
     state.window = window;
-    if (!SendMacroStep(state, vk)) {
+    state.generation = generation;
+    if (SangUsesRepeatKey(vk)) state.nextEdge = g_sang.next;
+    else if (!SendMacroStep(state, vk)) {
         state = {};
-        g_macroSwallow[index].store(0);
         return;
     }
     ScheduleNextMacroTick();
@@ -5601,10 +6069,11 @@ static DWORD WINAPI MacroThreadProc(LPVOID) {
         bool quit = false;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) { quit = true; break; }
-            if (msg.message == WM_MACRO_DOWN) MacroBegin((int)msg.wParam, (HWND)msg.lParam);
+            if (msg.message == WM_MACRO_DOWN) MacroBegin(msg.wParam, (HWND)msg.lParam);
             else if (msg.message == WM_MACRO_UP) MacroEnd((int)msg.wParam);
             else if (msg.message == WM_MACRO_HALT) MacroHaltVk((DWORD)msg.wParam);
-            else if (msg.message == WM_MACRO_FX) StartFx((DWORD)msg.wParam, (HWND)msg.lParam);
+            else if (msg.message == WM_MACRO_FX || msg.message == WM_MACRO_SANG)
+                QueueSequence(msg.message == WM_MACRO_SANG, (DWORD)msg.wParam, (HWND)msg.lParam);
             else if (msg.message == WM_HOOK_STOP) StopMacroRepeats();
             else {
                 TranslateMessage(&msg);
@@ -5693,7 +6162,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     InitTooltip();
     AddTrayIcon();
     IndicatorSet(g_opts.indicator, g_mode.load(), g_opts.accent);
-    if (g_modeVk.load() == VK_CAPITAL) ForceCapsLockOff();
+    if (g_modeSwitchEnabled.load() && g_modeVk.load() == VK_CAPITAL) ForceCapsLockOff();
     g_soruScan = MapVirtualKeyW(SORU_VK, MAPVK_VK_TO_VSC);
     g_hookInst = hInst;
     HANDLE hookThread = CreateThread(nullptr, 0, HookThreadProc, nullptr, 0, nullptr);
