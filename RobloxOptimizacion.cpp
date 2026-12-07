@@ -158,12 +158,19 @@ constexpr std::array<DWORD, MACRO_COUNT> DefaultRepeatKeys() {
     return keys;
 }
 enum MacroSpeed { MACRO_PACED, MACRO_FAST, MACRO_SUPER_FAST, MACRO_SPEED_COUNT };
-constexpr std::array<int, MACRO_SPEED_COUNT> MACRO_PRESET_MS{34, 14, 12};
+constexpr std::array<int, MACRO_SPEED_COUNT> MACRO_PRESET_MS{34, 14, 10};
 constexpr Range RANGE_REPEAT_MS{MACRO_PRESET_MS[MACRO_SUPER_FAST], 100, 1, MACRO_PRESET_MS[MACRO_PACED]};
+constexpr auto REPEAT_TAP_SPACING = std::chrono::milliseconds(RANGE_REPEAT_MS.lo);
 static int MacroPreset(int delayMs) {
     for (int i = 0; i < MACRO_SPEED_COUNT; ++i)
         if (MACRO_PRESET_MS[i] == delayMs) return i;
     return -1;
+}
+static int LoadRepeatDelay(int preset, uint64_t savedMs) {
+    // v1.0.14 saved 12 ms for Super fast. Follow the updated preset on upgrade.
+    if (preset == MACRO_SUPER_FAST && savedMs == 12) return MACRO_PRESET_MS[MACRO_SUPER_FAST];
+    if (savedMs >= RANGE_REPEAT_MS.lo && savedMs <= RANGE_REPEAT_MS.hi) return (int)savedMs;
+    return MACRO_PRESET_MS[preset];
 }
 constexpr unsigned REPEAT_INDEX_BITS = 8;
 constexpr UINT_PTR REPEAT_INDEX_MASK = (1u << REPEAT_INDEX_BITS) - 1;
@@ -975,7 +982,7 @@ static bool HttpGetTextBounded(const std::wstring& host, const std::wstring& pat
     return result.first;
 }
 
-constexpr const wchar_t* APP_VERSION = L"1.0.14";
+constexpr const wchar_t* APP_VERSION = L"1.1.4";
 constexpr const wchar_t* UPDATE_API_HOST = L"api.github.com";
 constexpr const wchar_t* UPDATE_API_PATH = L"/repos/zxnkyzzzzz/metasoru/releases/latest";
 constexpr const char* UPDATE_URL_PREFIX = "https://github.com/zxnkyzzzzz/metasoru/releases/download/";
@@ -1516,13 +1523,9 @@ static std::vector<MacroConfig> ParseMacroConfigs(const std::string& body) {
         auto name = MacroNameFromUtf8(entry["name"].get_ref<const std::string&>());
         const auto macros = entry["macros"].get<uint64_t>(), speed = entry["speed"].get<uint64_t>();
         if (!IsMacroConfigName(name) || FindMacroConfig(result, name) >= 0 || macros > ALL_MACROS || speed >= MACRO_SPEED_COUNT) return {};
-        int delayMs = MACRO_PRESET_MS[(size_t)speed];
         const auto delay = entry.find("repeatDelayMs");
-        if (delay != entry.end() && delay->is_number_unsigned()) {
-            const auto ms = delay->get<uint64_t>();
-            if (ms >= RANGE_REPEAT_MS.lo && ms <= RANGE_REPEAT_MS.hi) delayMs = (int)ms;
-        }
-        result.push_back({ std::move(name), (unsigned)macros, delayMs });
+        const auto ms = delay != entry.end() && delay->is_number_unsigned() ? delay->get<uint64_t>() : 0;
+        result.push_back({ std::move(name), (unsigned)macros, LoadRepeatDelay((int)speed, ms) });
     }
     return result;
 }
@@ -1641,8 +1644,9 @@ static bool ParseSettings(const std::string& body, DWORD& vk, unsigned& mask, ch
         if (v < ACCENT_COUNT) o.accent = (int)v;
     }
     if (ParseInt(body, "Macros=", v) && v >= 0 && v <= (long)ALL_MACROS) o.macros = (unsigned)v;
-    if (ParseInt(body, "MacroSpeed=", v) && v >= MACRO_PACED && v < MACRO_SPEED_COUNT) o.repeatDelayMs = MACRO_PRESET_MS[v];
-    if (ParseInt(body, "\nRepeatDelayMs=", v) && v >= RANGE_REPEAT_MS.lo && v <= RANGE_REPEAT_MS.hi) o.repeatDelayMs = (int)v;
+    const int preset = ParseInt(body, "MacroSpeed=", v) && v >= MACRO_PACED && v < MACRO_SPEED_COUNT ? (int)v : MACRO_PACED;
+    const auto savedRepeatMs = ParseInt(body, "\nRepeatDelayMs=", v) && v > 0 ? (uint64_t)v : 0;
+    o.repeatDelayMs = LoadRepeatDelay(preset, savedRepeatMs);
     const auto readKey = [&](const char* name, DWORD& slot) {
         long value = 0;
         if (!ParseInt(body, name, value) || value <= 0) return;
@@ -2904,6 +2908,7 @@ struct HeldMacro {
     MacroClock::time_point nextEdge{};
 };
 static HeldMacro g_heldMacros[MACRO_COUNT];
+static MacroClock::time_point g_nextRepeatTap{};
 static HANDLE g_macroTimer = nullptr;
 static DWORD g_macroThreadId = 0;
 static HANDLE g_macroThread = nullptr;
@@ -3054,7 +3059,8 @@ static void StopMacroRepeats() {
     }
 }
 static bool SendMacroStep(HeldMacro& state, DWORD vk) {
-    if (g_macroAsync.load(std::memory_order_relaxed) && state.generation != g_repeatGeneration.load()) {
+    const bool worker = g_macroAsync.load(std::memory_order_relaxed);
+    if (worker && state.generation != g_repeatGeneration.load()) {
         StopMacro(state, vk);
         return false;
     }
@@ -3063,9 +3069,11 @@ static bool SendMacroStep(HeldMacro& state, DWORD vk) {
         return false;
     }
     state.down = false;
-    const int delayMs = g_macroAsync.load(std::memory_order_relaxed) ? g_repeatDelayMs.load() : g_opts.repeatDelayMs;
+    const int delayMs = worker ? g_repeatDelayMs.load() : g_opts.repeatDelayMs;
     // Measure from this tap so a late timer never sends a burst to catch up.
-    state.nextEdge = MacroClock::now() + std::chrono::milliseconds(delayMs);
+    const auto sentAt = MacroClock::now();
+    state.nextEdge = sentAt + std::chrono::milliseconds(delayMs);
+    if (worker) g_nextRepeatTap = sentAt + REPEAT_TAP_SPACING;
     return true;
 }
 // The hook only decides whether to swallow. Sending the tap happens on the macro
@@ -3129,7 +3137,7 @@ static void ScheduleNextMacroTick() {
     for (const SequenceRequest& request : g_sequenceRequests)
         if (request.window) next = std::min(next, request.next);
     for (const HeldMacro& state : g_heldMacros)
-        if (state.window) next = std::min(next, state.nextEdge);
+        if (state.window) next = std::min(next, std::max(state.nextEdge, g_nextRepeatTap));
     if (next != MacroClock::time_point::max()) ScheduleMacroTick(next);
 }
 static void StartFx(DWORD trigger, HWND target) {
@@ -3219,11 +3227,13 @@ static void TickMacros() {
         }
     }
     if (g_sang.window) AdvanceSang(foreground, modifiers, now);
+    const bool worker = g_macroAsync.load(std::memory_order_relaxed);
+    int nextRepeat = -1;
     for (int i = 0; i < MACRO_COUNT; ++i) {
         HeldMacro& state = g_heldMacros[i];
         if (!state.window) continue;
         const DWORD vk = MACRO_KEYS[i].vk;
-        if (g_macroAsync.load(std::memory_order_relaxed) && !g_macroSwallow[i].load()) {
+        if (worker && !g_macroSwallow[i].load()) {
             StopMacro(state, vk);
             continue;
         }
@@ -3239,8 +3249,13 @@ static void TickMacros() {
             }
         }
         if (SangUsesRepeatKey(vk)) state.nextEdge = g_sang.next;
-        else if (state.nextEdge <= now) SendMacroStep(state, vk);
+        else if (state.nextEdge <= now) {
+            if (!worker) SendMacroStep(state, vk);
+            else if (nextRepeat < 0 || state.nextEdge < g_heldMacros[nextRepeat].nextEdge) nextRepeat = i;
+        }
     }
+    if (nextRepeat >= 0 && g_nextRepeatTap <= now)
+        SendMacroStep(g_heldMacros[nextRepeat], MACRO_KEYS[nextRepeat].vk);
     ScheduleNextMacroTick();
 }
 
@@ -6250,6 +6265,7 @@ static void MacroBegin(WPARAM start, HWND window) {
     state.window = window;
     state.generation = generation;
     if (SangUsesRepeatKey(vk)) state.nextEdge = g_sang.next;
+    else if (MacroClock::now() < g_nextRepeatTap) state.nextEdge = MacroClock::now();
     else if (!SendMacroStep(state, vk)) {
         state = {};
         return;
