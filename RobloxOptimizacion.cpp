@@ -198,6 +198,7 @@ struct Opts {
     DWORD macroToggleKey = 0;
     bool macroTogglePopup = true;
     bool macroToggleSound = true;
+    bool resumeHeldRepeats = false;
     DWORD fxKey = 0;
     DWORD sangKey = 0;
     bool fxEnabled = true;
@@ -338,6 +339,7 @@ static std::atomic<DWORD> g_repeatKeys[MACRO_COUNT];
 static std::atomic<unsigned> g_repeatMask{ 0 };
 static std::atomic<bool> g_stopRepeatsOnSwitch{ true };
 static std::atomic<int> g_repeatDelayMs{ RANGE_REPEAT_MS.def };
+static std::atomic<bool> g_resumeHeldRepeats{ false };
 static std::atomic<int> g_fxDelayMs{ RANGE_FX_MS.def };
 static std::atomic<int> g_sangDelayMs{ RANGE_SANG_MS.def };
 static std::atomic<bool> g_profilePromptOpen{ false };
@@ -982,7 +984,7 @@ static bool HttpGetTextBounded(const std::wstring& host, const std::wstring& pat
     return result.first;
 }
 
-constexpr const wchar_t* APP_VERSION = L"1.1.4";
+constexpr const wchar_t* APP_VERSION = L"1.1.5";
 constexpr const wchar_t* UPDATE_API_HOST = L"api.github.com";
 constexpr const wchar_t* UPDATE_API_PATH = L"/repos/zxnkyzzzzz/metasoru/releases/latest";
 constexpr const char* UPDATE_URL_PREFIX = "https://github.com/zxnkyzzzzz/metasoru/releases/download/";
@@ -1549,6 +1551,7 @@ static std::string SerializeSettings(DWORD vk, unsigned mask, const Opts& o, con
         "\nMacroToggleKey=" + std::to_string(o.macroToggleKey) +
         "\nMacroTogglePopup=" + (o.macroTogglePopup ? "1" : "0") +
         "\nMacroToggleSound=" + (o.macroToggleSound ? "1" : "0") +
+        "\nResumeHeldRepeats=" + (o.resumeHeldRepeats ? "1" : "0") +
         "\nFxKey=" + std::to_string(o.fxKey) +
         "\nSangKey=" + std::to_string(o.sangKey) +
         "\nFxEnabled=" + (o.fxEnabled ? "1" : "0") +
@@ -1576,6 +1579,7 @@ static bool OptsEqual(const Opts& a, const Opts& b) {
            a.fxEnabled == b.fxEnabled && a.sangEnabled == b.sangEnabled &&
            a.stopRepeatsOnSwitch == b.stopRepeatsOnSwitch &&
            a.macroTogglePopup == b.macroTogglePopup && a.macroToggleSound == b.macroToggleSound &&
+           a.resumeHeldRepeats == b.resumeHeldRepeats &&
            a.repeatKeys == b.repeatKeys &&
            a.fxDelayMs == b.fxDelayMs && a.sangDelayMs == b.sangDelayMs && a.macroConfig == b.macroConfig;
 }
@@ -1635,6 +1639,7 @@ static bool ParseSettings(const std::string& body, DWORD& vk, unsigned& mask, ch
     o.stopRepeatsOnSwitch = ParseFlag(body, "\nStopRepeatsOnSwitch=", o.stopRepeatsOnSwitch);
     o.macroTogglePopup = ParseFlag(body, "\nMacroTogglePopup=", o.macroTogglePopup);
     o.macroToggleSound = ParseFlag(body, "\nMacroToggleSound=", o.macroToggleSound);
+    o.resumeHeldRepeats = ParseFlag(body, "\nResumeHeldRepeats=", o.resumeHeldRepeats);
     long v = 0;
     if (ParseInt(body, "TipStyle=", v) && v >= 0 && v < TIP_STYLES) o.tipStyle = (int)v;
     if (ParseInt(body, "Indicator=", v) && v >= 0 && v < IND_CHOICES) o.indicator = (int)v;
@@ -1692,6 +1697,7 @@ static void SyncTiming(const Opts& o) {
     g_repeatMask.store(o.macros);
     g_stopRepeatsOnSwitch.store(o.stopRepeatsOnSwitch);
     g_repeatDelayMs.store(o.repeatDelayMs);
+    g_resumeHeldRepeats.store(o.resumeHeldRepeats);
     g_fxDelayMs.store(o.fxDelayMs);
     g_sangDelayMs.store(o.sangDelayMs);
     g_useAttrOn.store(o.useAttr);
@@ -2921,6 +2927,7 @@ constexpr UINT WM_MACRO_UP = WM_APP + 41;
 constexpr UINT WM_MACRO_HALT = WM_APP + 42;
 constexpr UINT WM_MACRO_FX = WM_APP + 43;
 constexpr UINT WM_MACRO_SANG = WM_APP + 44;
+constexpr UINT WM_MACRO_TAKEOVER = WM_APP + 45;
 constexpr DWORD SHORTCUT_RELEASED = 0x80000000u;
 constexpr std::chrono::milliseconds SANG_HOLD{ 28 }, SANG_GAP{ RANGE_SANG_MS.def };
 enum class SangEdge { Press, Release, Tap };
@@ -3078,7 +3085,7 @@ static bool SendMacroStep(HeldMacro& state, DWORD vk) {
 }
 // The hook only decides whether to swallow. Sending the tap happens on the macro
 // thread, because SendInput inside a low-level hook stalls every key on the machine.
-static bool TrackMacroAsync(int index, bool down) {
+static bool TrackMacroAsync(int index, bool down, bool takeOver = false) {
     if (index < 0 || !g_macroThreadId) return false;
     const DWORD vk = MACRO_KEYS[index].vk;
     if (!down) {
@@ -3094,7 +3101,7 @@ static bool TrackMacroAsync(int index, bool down) {
     if (vk == VK_LBUTTON && (!GetCursorPos(&cursor) || GetAncestor(WindowFromPoint(cursor), GA_ROOT) != foreground)) return false;
     g_macroSwallow[index].store(1);
     const WPARAM start = ((WPARAM)g_repeatGeneration.load() << REPEAT_INDEX_BITS) | (WPARAM)index;
-    if (!PostThreadMessageW(g_macroThreadId, WM_MACRO_DOWN, start, (LPARAM)foreground)) {
+    if (!PostThreadMessageW(g_macroThreadId, takeOver ? WM_MACRO_TAKEOVER : WM_MACRO_DOWN, start, (LPARAM)foreground)) {
         g_macroSwallow[index].store(0);
         return false;
     }
@@ -3387,10 +3394,12 @@ enum ShortcutAction { SHORTCUT_MODE, SHORTCUT_HIDE, SHORTCUT_PAUSE, SHORTCUT_FX,
 struct ShortcutMatch { DWORD binding = 0; int action = 0; };
 struct InputKeyState {
     uint64_t order = 0;
+    HWND foreground = nullptr;
     unsigned captureSession = 0;
     bool swallowed = false;
     bool delayedModifier = false;
     bool modifierUsed = false;
+    bool passRelease = false;
 };
 struct DeferredSequence { DWORD binding = 0; HWND window = nullptr; };
 static InputKeyState g_inputKeys[SHORTCUT_KEY_LIMIT];
@@ -3398,6 +3407,7 @@ static uint64_t g_inputOrder = 0;
 static ShortcutMatch g_pendingSingle;
 static DWORD g_activeRepeats[MACRO_COUNT]{};
 static DeferredSequence g_deferredSequences[2];
+static std::atomic<unsigned> g_pauseChange{ 0 };
 
 static void CancelRobloxRepeats() {
     if (!g_stopRepeatsOnSwitch.load() || !g_repeatMask.load() || !MacroInRoblox(MacroForeground())) return;
@@ -3445,7 +3455,7 @@ static bool RunShortcut(ShortcutMatch match) {
     case SHORTCUT_HIDE:
         return g_mainHwnd && PostMessageW(g_mainHwnd, WM_APP_TOGGLE_TASKBAR, match.binding, 0);
     case SHORTCUT_PAUSE:
-        return g_mainHwnd && PostMessageW(g_mainHwnd, WM_APP_TOGGLE_MACROS, match.binding, 0);
+        return g_mainHwnd && PostMessageW(g_mainHwnd, WM_APP_TOGGLE_MACROS, match.binding, (LPARAM)MacroForeground());
     case SHORTCUT_FX: case SHORTCUT_SANG: {
         const bool sang = match.action == SHORTCUT_SANG;
         const HWND target = MacroForeground();
@@ -3507,6 +3517,23 @@ static void TrackShortcutRelease(DWORD key, InputKeyState released, bool setting
         g_pendingSingle = {};
     }
     if (released.delayedModifier && !released.modifierUsed && !ranSingle) ReplayModifier(key, true);
+}
+
+static void ResumeHeldRepeats(unsigned change, HWND target) {
+    if (change != g_pauseChange.load() || g_macrosPaused || !g_resumeHeldRepeats.load() ||
+        !g_macroAsync.load() || !target || target != MacroForeground() || !MacroInRoblox(target)) return;
+    for (int i = 0; i < MACRO_COUNT; ++i) {
+        const DWORD vk = MACRO_KEYS[i].vk;
+        InputKeyState& key = g_inputKeys[vk];
+        if (!key.order || key.foreground != target || (key.swallowed && !key.passRelease) ||
+            ActiveShortcut(SHORTCUT_REPEAT + i) != vk || g_activeRepeats[i] ||
+            !TrackMacroAsync(i, true, true)) continue;
+        g_activeRepeats[i] = vk;
+        key.swallowed = true;
+        // The original physical press reached the game. Preserve its release
+        // in case focus changes or the worker cannot send the synthetic release.
+        key.passRelease = true;
+    }
 }
 static void TrackShortcutPress(DWORD key, InputKeyState& state) {
     g_pendingSingle = {};
@@ -3594,7 +3621,7 @@ static bool TrackShortcutInput(DWORD key, bool down) {
         TrackShortcutRelease(key, released, settings);
         if (settings && released.captureSession && g_kbCapturing.load())
             PostMessageW(g_kbHwnd, WM_APP_KEY_CAPTURED, key, released.captureSession * 2 + 1);
-        return released.swallowed;
+        return released.swallowed && !released.passRelease;
     }
     if (state.order) return state.swallowed;
     state.order = ++g_inputOrder;
@@ -3603,6 +3630,7 @@ static bool TrackShortcutInput(DWORD key, bool down) {
         return false;
     }
     if (!settings) {
+        if (g_macrosPaused && g_resumeHeldRepeats.load()) state.foreground = MacroForeground();
         if (IsHotbarKey(key)) CancelRobloxRepeats();
         TrackShortcutPress(key, state);
         return state.swallowed;
@@ -3670,6 +3698,7 @@ static void ForceCapsLockOff() {
 
 static std::atomic<DWORD> g_hookThreadId{ 0 };
 constexpr UINT WM_HOOK_STOP = WM_APP + 31;
+constexpr UINT WM_HOOK_RESUME_HELD = WM_APP + 32;
 
 static void RequestMacroStop() {
     if (g_macroThreadId) PostThreadMessageW(g_macroThreadId, WM_HOOK_STOP, 0, 0);
@@ -3769,7 +3798,7 @@ enum {
     KB_MAC_0, KB_MAC_1, KB_MAC_2, KB_MAC_3, KB_MAC_4, KB_MAC_5, KB_MAC_6, KB_MAC_7, KB_MAC_8,
     KB_REPEAT_0, KB_REPEAT_LAST = KB_REPEAT_0 + MACRO_COUNT - 1,
     KB_STOP_REPEATS_ON_SWITCH,
-    KB_MSPD_0, KB_MSPD_1, KB_MSPD_2, KB_REPEATWAIT, KB_MKEY, KB_PAUSE_POPUP, KB_PAUSE_SOUND,
+    KB_MSPD_0, KB_MSPD_1, KB_MSPD_2, KB_REPEATWAIT, KB_MKEY, KB_PAUSE_POPUP, KB_PAUSE_SOUND, KB_RESUME_HELD,
     KB_FXKEY, KB_FXWAIT, KB_SANGKEY, KB_SANGWAIT, KB_FX_SWITCH, KB_SANG_SWITCH,
     KB_PROFILE_PICK, KB_PROFILE_CREATE, KB_PROFILE_SAVE, KB_PROFILE_DELETE,
     KB_CAPTURE_LEFT, KB_CAPTURE_CLEAR,
@@ -4011,6 +4040,8 @@ static RECT KbRect(int id) {
         const int right = KbMacroKeyPanelRight() - 16 - (id == KB_PAUSE_POPUP ? 60 : 0);
         return { KbPx(right - 50), KbPx(KB_MACRO_CONTROL_TOP), KbPx(right), KbPx(KB_MACRO_CONTROL_BOTTOM) };
     }
+    case KB_RESUME_HELD:
+        return { KbPx(KbContentR() - 69), KbPx(242), KbPx(KbContentR() - 20), KbPx(264) };
     case KB_MODE_OFF: case KB_MODE_X: case KB_MODE_Z: case KB_MODE_C: case KB_MODE_V:
         return KbChipRect(id - KB_MODE_OFF);
     case KB_MODE_ADD:
@@ -4198,6 +4229,7 @@ static bool KbTabDirty(int tab) {
                    g_kbOpts.modeSwitchEnabled != g_opts.modeSwitchEnabled || g_kbOpts.includeOff != g_opts.includeOff;
     case 5: return g_kbOpts.macros != g_opts.macros || g_kbOpts.repeatDelayMs != g_opts.repeatDelayMs ||
                    g_kbOpts.macroTogglePopup != g_opts.macroTogglePopup || g_kbOpts.macroToggleSound != g_opts.macroToggleSound ||
+                   g_kbOpts.resumeHeldRepeats != g_opts.resumeHeldRepeats ||
                    g_kbOpts.stopRepeatsOnSwitch != g_opts.stopRepeatsOnSwitch ||
                    g_kbOpts.repeatKeys != g_opts.repeatKeys ||
                    g_kbOpts.macroToggleKey != g_opts.macroToggleKey || g_kbOpts.macroConfig != g_opts.macroConfig ||
@@ -4920,6 +4952,7 @@ static void KbPaint(HWND hwnd) {
                 KbFlagShape(g, id, capture, acc);
             }
             KbFlagShape(g, KB_STOP_REPEATS_ON_SWITCH, g_kbOpts.stopRepeatsOnSwitch, acc);
+            KbFlagShape(g, KB_RESUME_HELD, g_kbOpts.resumeHeldRepeats, acc);
             KbSegmentedShapes(g, MACRO_SPEED_COUNT, KbMSpdRect, MacroPreset(g_kbOpts.repeatDelayMs), KB_MSPD_0, acc, accHi);
             for (const int id : {KB_REPEATWAIT, KB_FXWAIT, KB_SANGWAIT}) {
                 const auto& range = id == KB_REPEATWAIT ? RANGE_REPEAT_MS : id == KB_FXWAIT ? RANGE_FX_MS : RANGE_SANG_MS;
@@ -5129,6 +5162,10 @@ static void KbPaint(HWND hwnd) {
         KbFlagText(dc, KB_STOP_REPEATS_ON_SWITCH, g_kbOpts.stopRepeatsOnSwitch, accHi);
         KbText(dc, L"In Roblox, Stop on switch ends held repeats on slot keys, scroll, or a new M1 repeat.",
             { KbPx(KbContentX() + 16), KbPx(252), KbPx(KbContentR() - 16), KbPx(266) }, g_kbFontTiny, KB_TEXT_FAINT, DT_LEFT);
+        const RECT resumeHeld = KbRect(KB_RESUME_HELD);
+        KbText(dc, L"Take over held keys on resume", { resumeHeld.left - KbPx(205), resumeHeld.top, resumeHeld.left - KbPx(8), resumeHeld.bottom },
+            g_kbFontTiny, KB_TEXT_DIM, DT_RIGHT);
+        KbFlagText(dc, KB_RESUME_HELD, g_kbOpts.resumeHeldRepeats, accHi);
         KbText(dc, L"SPEED", { KbPx(KbContentX() + 16), KbPx(294), KbPx(KbContentR() - 16), KbPx(310) }, g_kbFontLabel, KB_TEXT_FAINT, DT_LEFT);
         KbText(dc, std::to_wstring(g_kbOpts.repeatDelayMs) + L" ms per tap",
             { KbPx(KbContentX() + 64), KbPx(294), KbPx(KbFxPanelLeft() - 28), KbPx(310) }, g_kbFontTiny, KB_TEXT_DIM, DT_RIGHT);
@@ -5743,6 +5780,7 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             else if (pressed == KB_MKEY) KbToggleCapture(hwnd, CAP_PAUSE);
             else if (pressed == KB_PAUSE_POPUP) KbToggleFlag(hwnd, g_kbOpts.macroTogglePopup);
             else if (pressed == KB_PAUSE_SOUND) KbToggleFlag(hwnd, g_kbOpts.macroToggleSound);
+            else if (pressed == KB_RESUME_HELD) KbToggleFlag(hwnd, g_kbOpts.resumeHeldRepeats);
             else if (pressed == KB_FXKEY) KbToggleCapture(hwnd, CAP_FX);
             else if (pressed == KB_SANGKEY) KbToggleCapture(hwnd, CAP_SANG);
             else if (pressed == KB_FX_SWITCH) KbToggleFlag(hwnd, g_kbOpts.fxEnabled);
@@ -6143,13 +6181,18 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (g_keyConfigured && g_opts.statusTip)
             ShowTip(L"MetaSoru running\n" + ModeKeyStatus() + (g_opts.modeSwitchEnabled ? L"\n" + CycleText() : L""), STATUS_TIP_MS);
         return 0;
-    case WM_APP_TOGGLE_MACROS:
+    case WM_APP_TOGGLE_MACROS: {
         if ((DWORD)wp != g_macroToggleVk.load()) return 0;
-        g_macrosPaused = !g_macrosPaused;
-        RequestMacroStop();
-        ShowMacroToggleFeedback(g_macrosPaused.load());
+        const bool paused = !g_macrosPaused.load();
+        g_macrosPaused = paused;
+        const unsigned change = ++g_pauseChange;
+        if (paused) RequestMacroStop();
+        else if (const DWORD hookId = g_hookThreadId.load(); hookId && g_resumeHeldRepeats.load())
+            PostThreadMessageW(hookId, WM_HOOK_RESUME_HELD, change, lp);
+        ShowMacroToggleFeedback(paused);
         if (g_kbHwnd) PostMessageW(g_kbHwnd, WM_APP_REFRESH, 0, 0);
         return 0;
+    }
     case WM_APP_TOGGLE_TASKBAR:
         if ((DWORD)wp != g_hideVk.load()) return 0;
         g_taskbarHidden = !g_taskbarHidden;
@@ -6250,7 +6293,7 @@ static void ReplaceOldInstance() {
     WaitForSingleObject(mutex, 3000);
 }
 
-static void MacroBegin(WPARAM start, HWND window) {
+static void MacroBegin(WPARAM start, HWND window, bool takeOver = false) {
     const int index = (int)(start & REPEAT_INDEX_MASK);
     const unsigned generation = (unsigned)(start >> REPEAT_INDEX_BITS);
     if (index >= MACRO_COUNT || generation != g_repeatGeneration.load() || !MacroEnabled(index) || MacroModifiersDown()) return;
@@ -6259,6 +6302,11 @@ static void MacroBegin(WPARAM start, HWND window) {
     const DWORD vk = MACRO_KEYS[index].vk;
     if (window != MacroForeground() || !MacroTargetOk(vk, window)) return;
     if (vk == VK_LBUTTON && !CursorOverMacroTarget(window)) return;
+    if (takeOver) {
+        if (!g_resumeHeldRepeats.load() || !g_macroSwallow[index].load() || !MacroInRoblox(window)) return;
+        INPUT release = MacroInput(vk, true);
+        if (MacroSend(1, &release) != 1) return;
+    }
     state = {};
     state.held = true;
     state.take = true;
@@ -6299,7 +6347,8 @@ static DWORD WINAPI MacroThreadProc(LPVOID) {
         bool quit = false;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) { quit = true; break; }
-            if (msg.message == WM_MACRO_DOWN) MacroBegin(msg.wParam, (HWND)msg.lParam);
+            if (msg.message == WM_MACRO_DOWN || msg.message == WM_MACRO_TAKEOVER)
+                MacroBegin(msg.wParam, (HWND)msg.lParam, msg.message == WM_MACRO_TAKEOVER);
             else if (msg.message == WM_MACRO_UP) MacroEnd((int)msg.wParam);
             else if (msg.message == WM_MACRO_HALT) MacroHaltVk((DWORD)msg.wParam);
             else if (msg.message == WM_MACRO_FX || msg.message == WM_MACRO_SANG)
@@ -6331,6 +6380,10 @@ static DWORD WINAPI HookThreadProc(LPVOID) {
     g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHook, g_hookInst, 0);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_HOOK_RESUME_HELD && !msg.hwnd) {
+            ResumeHeldRepeats((unsigned)msg.wParam, (HWND)msg.lParam);
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
