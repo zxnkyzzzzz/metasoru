@@ -310,6 +310,7 @@ constexpr UINT WM_APP_OPEN_SETTINGS = WM_APP + 10;
 constexpr UINT WM_APP_TOGGLE_MACROS = WM_APP + 11;
 constexpr UINT WM_APP_CHECK_UPDATE = WM_APP + 12;
 constexpr UINT WM_APP_HOOK_READY = WM_APP + 13;
+constexpr UINT WM_APP_SCREENSHOT_INPUT = WM_APP + 14;
 static HWND g_mainHwnd = nullptr;
 static HWND g_kbHwnd = nullptr;
 static std::atomic<bool> g_kbIsFg{ false };
@@ -964,7 +965,7 @@ static bool HttpGetTextBounded(const std::wstring& host, const std::wstring& pat
     return result.first;
 }
 
-constexpr const wchar_t* APP_VERSION = L"1.0.10";
+constexpr const wchar_t* APP_VERSION = L"1.0.11";
 constexpr const wchar_t* UPDATE_API_HOST = L"api.github.com";
 constexpr const wchar_t* UPDATE_API_PATH = L"/repos/zxnkyzzzzz/metasoru/releases/latest";
 constexpr const char* UPDATE_URL_PREFIX = "https://github.com/zxnkyzzzzz/metasoru/releases/download/";
@@ -1343,6 +1344,14 @@ static bool IsModifierVk(DWORD vk) {
     }
     return false;
 }
+static bool IsWinKey(DWORD key) { return key == VK_LWIN || key == VK_RWIN; }
+static bool IsShiftKey(DWORD key) { return key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT; }
+static bool IsScreenshotBinding(DWORD binding) {
+    const DWORD first = ShortcutFirst(binding), second = ShortcutSecond(binding);
+    return first == VK_SNAPSHOT || second == VK_SNAPSHOT ||
+        (IsWinKey(first) && (IsShiftKey(second) || second == VK_SPACE)) ||
+        (IsShiftKey(first) && IsWinKey(second));
+}
 static bool IsShortcutKey(DWORD vk) {
     return vk > 0 && vk < SHORTCUT_KEY_LIMIT && vk != 0xff && vk != VK_PACKET && vk != VK_PROCESSKEY;
 }
@@ -1538,7 +1547,7 @@ static bool ParseSettings(const std::string& body, DWORD& vk, unsigned& mask, ch
     if (p == std::string::npos) return false;
     DWORD k = (DWORD)strtoul(body.c_str() + p + 8, nullptr, 10);
     if (!IsShortcut(k)) return false;
-    vk = k;
+    vk = IsScreenshotBinding(k) ? DEFAULT_MODE_VK : k;
     mask = ALL_MODES;
     size_t m = body.find("Modes=");
     if (m != std::string::npos) {
@@ -1583,7 +1592,7 @@ static bool ParseSettings(const std::string& body, DWORD& vk, unsigned& mask, ch
         long value = 0;
         if (!ParseInt(body, name, value) || value <= 0) return;
         const DWORD binding = (DWORD)value;
-        if (IsShortcut(binding) && binding != vk && binding != o.hideKey && binding != o.macroToggleKey &&
+        if (IsShortcut(binding) && !IsScreenshotBinding(binding) && binding != vk && binding != o.hideKey && binding != o.macroToggleKey &&
             binding != o.fxKey && binding != o.sangKey) slot = binding;
     };
     readKey("\nHideKey=", o.hideKey);
@@ -1592,7 +1601,8 @@ static bool ParseSettings(const std::string& body, DWORD& vk, unsigned& mask, ch
     readKey("\nSangKey=", o.sangKey);
     for (int i = 0; i < MACRO_COUNT; ++i) {
         const auto key = "\nRepeatKey" + std::to_string(i) + "=";
-        if (ParseInt(body, key.c_str(), v) && v > 0 && IsShortcut((DWORD)v)) o.repeatKeys[i] = (DWORD)v;
+        if (ParseInt(body, key.c_str(), v) && v > 0 && IsShortcut((DWORD)v) && !IsScreenshotBinding((DWORD)v))
+            o.repeatKeys[i] = (DWORD)v;
     }
     o.fxDelayMs = ParseRanged(body, "\nFxDelay=", RANGE_FX_MS);
     if (ParseInt(body, "\nMacroConfigIndex=", v) && v >= 0 && v < MAX_MACRO_CONFIGS) o.macroConfig = (int)v;
@@ -3324,6 +3334,7 @@ enum ShortcutAction { SHORTCUT_MODE, SHORTCUT_HIDE, SHORTCUT_PAUSE, SHORTCUT_FX,
 struct ShortcutMatch { DWORD binding = 0; int action = 0; };
 struct InputKeyState {
     uint64_t order = 0;
+    unsigned captureSession = 0;
     bool swallowed = false;
     bool delayedModifier = false;
     bool modifierUsed = false;
@@ -3401,30 +3412,33 @@ static bool RunShortcut(ShortcutMatch match) {
     g_activeRepeats[index] = match.binding;
     return true;
 }
-static void ReplayModifier(DWORD key, bool tap) {
+static bool ReplayModifier(DWORD key, bool tap) {
     INPUT input[2] = { MacroInput(key, false), MacroInput(key, true) };
     for (INPUT& event : input) {
         if (key == VK_RCONTROL || key == VK_RMENU || key == VK_LWIN || key == VK_RWIN)
             event.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
     }
-    MacroSend(tap ? 2 : 1, input);
+    const UINT count = tap ? 2u : 1u;
+    return MacroSend(count, input) == count;
 }
 static void RestoreUnmatchedModifiers() {
     for (const DWORD key : {VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN}) {
         InputKeyState& state = g_inputKeys[key];
-        if (state.delayedModifier && !state.modifierUsed) {
-            ReplayModifier(key, false);
+        if (state.delayedModifier && !state.modifierUsed && ReplayModifier(key, false)) {
             state.delayedModifier = false;
             state.swallowed = false;
         }
     }
 }
-static void TrackShortcutRelease(DWORD key, InputKeyState released, bool settings) {
+static void StopRepeatsUsingKey(DWORD key) {
     for (int i = 0; i < MACRO_COUNT; ++i) {
         if (!g_activeRepeats[i] || !ShortcutUses(g_activeRepeats[i], key)) continue;
         TrackMacroAsync(i, false);
         g_activeRepeats[i] = 0;
     }
+}
+static void TrackShortcutRelease(DWORD key, InputKeyState released, bool settings) {
+    StopRepeatsUsingKey(key);
     for (int i = 0; i < 2; ++i) {
         DeferredSequence& request = g_deferredSequences[i];
         if (!request.binding || ShortcutIsDown(request.binding)) continue;
@@ -3484,31 +3498,67 @@ static void TrackShortcutPress(DWORD key, InputKeyState& state) {
     }
 }
 
+static bool ScreenshotModifierDown(DWORD left, DWORD right) {
+    return g_inputKeys[left].order || g_inputKeys[right].order ||
+        ((GetAsyncKeyState(left) | GetAsyncKeyState(right)) & 0x8000);
+}
+static bool IsWindowsScreenshotInput(DWORD key) {
+    if (key == VK_SNAPSHOT) return true;
+    if (!IsWinKey(key) && !IsShiftKey(key) && key != 'S' && key != VK_SPACE) return false;
+    const bool win = ScreenshotModifierDown(VK_LWIN, VK_RWIN);
+    if (key == VK_SPACE) return win;
+    const bool shift = ScreenshotModifierDown(VK_LSHIFT, VK_RSHIFT);
+    return (win && shift) || (IsWinKey(key) && shift) || (IsShiftKey(key) && win);
+}
+static void PassWindowsScreenshotInput(DWORD key, bool settings) {
+    g_pendingSingle = {};
+    for (DWORD modifier : {VK_LWIN, VK_RWIN, VK_LSHIFT, VK_RSHIFT, VK_LMENU, VK_RMENU}) {
+        if (modifier == key || (key != VK_SNAPSHOT && (modifier == VK_LMENU || modifier == VK_RMENU))) continue;
+        InputKeyState& state = g_inputKeys[modifier];
+        if (!state.order) continue;
+        StopRepeatsUsingKey(modifier);
+        if (state.swallowed && ReplayModifier(modifier, false)) {
+            state.swallowed = false;
+            state.delayedModifier = false;
+            state.captureSession = 0;
+        }
+    }
+    if (settings && g_kbCapturing.load())
+        PostMessageW(g_kbHwnd, WM_APP_SCREENSHOT_INPUT, g_captureSession.load(), 0);
+}
+
 static bool TrackShortcutInput(DWORD key, bool down) {
     if (!IsShortcutKey(key)) return false;
     InputKeyState& state = g_inputKeys[key];
     const bool settings = g_kbHwnd && g_kbIsFg.load(std::memory_order_relaxed);
+    if (key == VK_SNAPSHOT) {
+        PassWindowsScreenshotInput(key, settings);
+        return false;
+    }
     if (!down) {
         const InputKeyState released = state;
         state = {};
         TrackShortcutRelease(key, released, settings);
-        if (released.swallowed) {
-            if (settings && g_kbCapturing.load())
-                PostMessageW(g_kbHwnd, WM_APP_KEY_CAPTURED, key, g_captureSession.load() * 2 + 1);
-            return true;
-        }
-    } else {
-        if (state.order) return state.swallowed;
-        state.order = ++g_inputOrder;
-        if (!settings && IsHotbarKey(key)) CancelRobloxRepeats();
+        if (settings && released.captureSession && g_kbCapturing.load())
+            PostMessageW(g_kbHwnd, WM_APP_KEY_CAPTURED, key, released.captureSession * 2 + 1);
+        return released.swallowed;
+    }
+    if (state.order) return state.swallowed;
+    state.order = ++g_inputOrder;
+    if (IsWindowsScreenshotInput(key)) {
+        PassWindowsScreenshotInput(key, settings);
+        return false;
     }
     if (!settings) {
-        if (down) TrackShortcutPress(key, state);
+        if (IsHotbarKey(key)) CancelRobloxRepeats();
+        TrackShortcutPress(key, state);
         return state.swallowed;
     }
     if (g_profilePromptOpen.load() || !g_kbCapturing.load() || key == VK_LBUTTON) return false;
-    PostMessageW(g_kbHwnd, WM_APP_KEY_CAPTURED, key, g_captureSession.load() * 2 + !down);
-    if (down) state.swallowed = true;
+    const unsigned session = g_captureSession.load();
+    if (!PostMessageW(g_kbHwnd, WM_APP_KEY_CAPTURED, key, session * 2)) return false;
+    state.captureSession = session;
+    state.swallowed = true;
     return true;
 }
 
@@ -5289,7 +5339,10 @@ static void KbFinishBinding(HWND hwnd, DWORD binding) {
         }
     }
     g_kbCaptureFirst = 0;
-    if (duplicate) {
+    if (IsScreenshotBinding(binding)) {
+        g_kbMsg = L"That shortcut is reserved for Windows capture.";
+        g_kbMsgKind = KB_MSG_ERROR;
+    } else if (duplicate) {
         g_kbMsg = ShortcutName(binding) + L" is already assigned. Try a different shortcut.";
         g_kbMsgKind = KB_MSG_ERROR;
     } else {
@@ -5465,6 +5518,13 @@ static LRESULT CALLBACK KeybindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         g_kbHot[KB_CHECK_UPD] = 1.0f;
         KbRepaint(hwnd);
         StartUpdateCheck(true);
+        return 0;
+    case WM_APP_SCREENSHOT_INPUT:
+        if (g_kbCapturing && (unsigned)wp == g_captureSession.load()) {
+            g_kbCaptureFirst = 0;
+            KbRefreshMsg();
+            KbRepaint(hwnd);
+        }
         return 0;
     case WM_ACTIVATE:
         g_kbIsFg.store(LOWORD(wp) != WA_INACTIVE);
